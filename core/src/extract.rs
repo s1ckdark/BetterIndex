@@ -4,6 +4,7 @@ use quick_xml::events::Event;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::sync::Mutex;
 use zip::ZipArchive;
 
@@ -95,7 +96,10 @@ pub fn extract_document_text(
 }
 
 // ============================================================================
-// 1. PDF Extraction via macOS Native PDFKit (CoreGraphics/Quartz)
+// 1. PDF Extraction
+//    - macOS: Native PDFKit (CoreGraphics/Quartz)
+//    - Linux/other: Poppler `pdftotext` (handles Korean CIDFont/CMap cleanly)
+//      with a safe built-in literal PDF text fallback if `pdftotext` is absent
 // ============================================================================
 
 #[cfg(target_os = "macos")]
@@ -112,20 +116,25 @@ unsafe extern "C" {
 #[cfg(target_os = "macos")]
 static PDFKIT_LOCK: Mutex<()> = Mutex::new(());
 
+fn has_pdf_magic_header(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 1024];
+    let Ok(n) = f.read(&mut header) else {
+        return false;
+    };
+    n >= 8 && header[..n].windows(5).any(|w| w == b"%PDF-")
+}
+
 fn extract_pdf_text(path: &Path, max_output_bytes: usize) -> Option<String> {
+    if !has_pdf_magic_header(path) {
+        return None;
+    }
+
     #[cfg(target_os = "macos")]
     {
         use std::ffi::{CStr, CString};
-
-        // Fast magic-byte precheck so empty/non-PDF files with `.pdf` extension skip PDFKit cleanly
-        {
-            let mut f = File::open(path).ok()?;
-            let mut header = [0u8; 1024];
-            let n = f.read(&mut header).ok()?;
-            if n < 8 || !header[..n].windows(5).any(|w| w == b"%PDF-") {
-                return None;
-            }
-        }
 
         let path_str = path.to_str()?;
         let c_path = CString::new(path_str).ok()?;
@@ -140,10 +149,166 @@ fn extract_pdf_text(path: &Path, max_output_bytes: usize) -> Option<String> {
         unsafe { betterindex_free_string(raw_ptr) };
         Some(text)
     }
+
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (path, max_output_bytes);
+        extract_pdf_text_linux(path, max_output_bytes)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn extract_pdf_text_linux(path: &Path, max_output_bytes: usize) -> Option<String> {
+    use std::io::ErrorKind;
+    use std::process::{Command, Stdio};
+
+    let page_limit = MAX_PDF_PAGES.to_string();
+    let safe_path = if path
+        .to_str()
+        .map(|s| s.starts_with('-'))
+        .unwrap_or(false)
+    {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    // 1. Primary: Poppler `pdftotext` (standard on Ubuntu via `poppler-utils`, excellent Korean CIDFont support)
+    let spawn_res = Command::new("pdftotext")
+        .args(["-f", "1", "-l", &page_limit, "-enc", "UTF-8", "-nopgbrk"])
+        .arg(&safe_path)
+        .arg("-")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+
+    match spawn_res {
+        Ok(mut child) => {
+            let cap = max_output_bytes.saturating_add(4096) as u64;
+            let mut buf = Vec::new();
+            let mut truncated = false;
+            if let Some(stdout) = child.stdout.take() {
+                let mut reader = stdout.take(cap);
+                let _ = reader.read_to_end(&mut buf);
+                if buf.len() as u64 >= cap {
+                    truncated = true;
+                }
+            }
+            if truncated {
+                let _ = child.kill();
+                let _ = child.wait();
+            } else {
+                let Ok(status) = child.wait() else {
+                    return None;
+                };
+                if !status.success() {
+                    return None;
+                }
+            }
+
+            if buf.is_empty() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            // 2. Fallback when `poppler-utils` is not installed: lightweight literal text stream parser
+            extract_pdf_literal_fallback(path, max_output_bytes)
+        }
+        Err(_) => None,
+    }
+}
+
+/// Lightweight fallback parser for uncompressed PDF `BT ... ET` text objects (`(...) Tj` / `[...] TJ`).
+/// Only used on non-macOS systems where `pdftotext` (`poppler-utils`) is not installed.
+#[cfg(not(target_os = "macos"))]
+fn extract_pdf_literal_fallback(path: &Path, max_output_bytes: usize) -> Option<String> {
+    let f = File::open(path).ok()?;
+    let mut raw = Vec::new();
+    f.take(8 * 1024 * 1024).read_to_end(&mut raw).ok()?;
+    if !raw.windows(4).any(|w| w == b"xref") && !raw.windows(5).any(|w| w == b"%%EOF") {
+        return None;
+    }
+
+    let mut out = String::new();
+    let mut i = 0usize;
+    let len = raw.len();
+
+    while i + 2 < len && out.len() < max_output_bytes {
+        // Find "BT" operator token
+        if raw[i] == b'B'
+            && raw[i + 1] == b'T'
+            && (i == 0 || raw[i - 1].is_ascii_whitespace())
+            && raw[i + 2].is_ascii_whitespace()
+        {
+            i += 2;
+            while i + 1 < len && out.len() < max_output_bytes {
+                if raw[i] == b'E'
+                    && raw[i + 1] == b'T'
+                    && raw[i - 1].is_ascii_whitespace()
+                    && (i + 2 == len || raw[i + 2].is_ascii_whitespace())
+                {
+                    i += 2;
+                    if !out.ends_with('\n') && !out.is_empty() {
+                        out.push('\n');
+                    }
+                    break;
+                }
+                if raw[i] == b'(' {
+                    i += 1;
+                    let mut depth = 1usize;
+                    let mut chunk = Vec::new();
+                    while i < len && depth > 0 {
+                        let b = raw[i];
+                        if b == b'\\' && i + 1 < len {
+                            i += 1;
+                            match raw[i] {
+                                b'n' => chunk.push(b'\n'),
+                                b'r' => chunk.push(b'\r'),
+                                b't' => chunk.push(b'\t'),
+                                other => chunk.push(other),
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        if b == b'(' {
+                            depth += 1;
+                            chunk.push(b);
+                        } else if b == b')' {
+                            depth -= 1;
+                            if depth > 0 {
+                                chunk.push(b);
+                            }
+                        } else {
+                            chunk.push(b);
+                        }
+                        i += 1;
+                    }
+                    let decoded = String::from_utf8_lossy(&chunk);
+                    if !decoded.trim().is_empty() {
+                        if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                            out.push(' ');
+                        }
+                        out.push_str(&decoded);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    if out.trim().is_empty() {
         None
+    } else {
+        Some(out)
     }
 }
 

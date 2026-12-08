@@ -223,6 +223,32 @@ fn fsevents_watcher_watches_hot_realtime_and_skips_cold_non_realtime() {
     }
     assert!(deleted, "FSEvents did not remove deleted Hot file from index");
 
+    // Create a brand-new nested directory inside Hot AFTER watcher started -> must also be watched in real time
+    // (critical on Linux inotify where new directories require dynamic watch registration)
+    let nested_dir = hot_dir.join("new_sub");
+    fs::create_dir_all(&nested_dir).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let nested_file = nested_dir.join("동적_하위폴더.txt");
+    fs::write(&nested_file, "동적 하위 폴더 실시간 감시 키워드_nested_live_777").unwrap();
+
+    let mut found_nested = false;
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(120));
+        let guard = db.lock().unwrap();
+        let res = guard
+            .search(&SearchQuery::simple("키워드_nested_live_777"))
+            .unwrap();
+        if !res.hits.is_empty() {
+            assert_eq!(res.hits[0].tier, IndexTier::Hot);
+            found_nested = true;
+            break;
+        }
+    }
+    assert!(
+        found_nested,
+        "Watcher did not dynamically watch newly created Hot subdirectory in time"
+    );
+
     let events = db
         .lock()
         .unwrap()

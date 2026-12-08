@@ -21,18 +21,103 @@ struct PendingEvent {
 }
 
 pub struct FsWatcherHandle {
-    _watcher: RecommendedWatcher,
+    watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
     stop_tx: mpsc::Sender<()>,
 }
 
 impl FsWatcherHandle {
     pub fn stop(self) {
         let _ = self.stop_tx.send(());
+        if let Ok(mut guard) = self.watcher.lock() {
+            let _ = guard.take();
+        }
     }
 }
 
-/// Start real-time macOS FSEvents watching strictly for tiers with `realtime_watch = true`.
-/// Events inside nested Cold (or non-realtime) directories are ignored automatically via `TierRouter`.
+/// Register watches for a root directory.
+/// - On macOS (`FSEvents`), a single recursive kernel stream is registered per root.
+/// - On Linux (`inotify`), we walk the tree skipping excluded directories (`.cache`, `node_modules`,
+///   `.git`, `snap`, etc.) and non-realtime Cold subtrees so we don't exhaust `fs.inotify.max_user_watches`.
+#[cfg(not(target_os = "macos"))]
+fn watch_filtered_tree(
+    watcher: &mut RecommendedWatcher,
+    root: &Path,
+    cfg: &Config,
+    matcher: &ExclusionMatcher,
+    router: &TierRouter,
+) -> (usize, bool) {
+    let mut watched_dirs = 0usize;
+    let mut hit_watch_limit = false;
+
+    let matcher_clone = matcher.clone();
+    let router_clone = router.clone();
+    let cfg_tiers = cfg.tiers.clone();
+    let root_buf = root.to_path_buf();
+
+    let walker = WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .ignore(false)
+        .parents(false)
+        .follow_links(false)
+        .filter_entry(move |e| {
+            let p = e.path();
+            if p == root_buf.as_path() {
+                return true;
+            }
+            if !e.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                return false;
+            }
+            if matcher_clone.is_excluded(p) {
+                return false;
+            }
+            match router_clone.tier_for_path(p) {
+                Some(tier) => {
+                    let tc = cfg_tiers.get(tier);
+                    tc.enabled && tc.realtime_watch
+                }
+                None => false,
+            }
+        })
+        .build();
+
+    for entry in walker.flatten() {
+        let p = entry.path();
+        if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        match watcher.watch(p, RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                watched_dirs += 1;
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let is_limit = matches!(err.kind, notify::ErrorKind::MaxFilesWatch)
+                    || msg.contains("No space left on device")
+                    || msg.contains("os error 28");
+                if is_limit {
+                    hit_watch_limit = true;
+                    warn!(
+                        "Linux inotify watch limit reached after {} directories (at {}). \
+                         Increase with: sudo sysctl -w fs.inotify.max_user_watches=524288",
+                        watched_dirs,
+                        p.display()
+                    );
+                    break;
+                }
+                debug!("Skipped inotify watch on {}: {err}", p.display());
+            }
+        }
+    }
+
+    (watched_dirs, hit_watch_limit)
+}
+
+/// Start real-time filesystem watching (macOS FSEvents / Linux inotify) strictly for tiers with
+/// `realtime_watch = true`. Events inside nested Cold (or non-realtime) directories are ignored
+/// automatically via `TierRouter`.
 pub fn start_watcher(db: Arc<Mutex<IndexDb>>, cfg: Config) -> Result<FsWatcherHandle> {
     let (ev_tx, ev_rx) = mpsc::channel::<notify::Result<Event>>();
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
@@ -41,22 +126,58 @@ pub fn start_watcher(db: Arc<Mutex<IndexDb>>, cfg: Config) -> Result<FsWatcherHa
         let _ = ev_tx.send(res);
     })?;
 
+    let matcher_init = ExclusionMatcher::from_config(&cfg);
+    let router_init = cfg.tier_router();
     let realtime_roots = TierRouter::realtime_watch_roots(&cfg);
+
     for (tier, root) in &realtime_roots {
-        if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
-            warn!(
-                "Failed to watch [{}] root {}: {e}",
-                tier.as_str(),
-                root.display()
-            );
-        } else {
-            info!(
-                "Watching [{}] root via FSEvents: {}",
-                tier.as_str(),
-                root.display()
-            );
+        #[cfg(target_os = "macos")]
+        {
+            if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
+                warn!(
+                    "Failed to watch [{}] root {}: {e}",
+                    tier.as_str(),
+                    root.display()
+                );
+            } else {
+                info!(
+                    "Watching [{}] root via FSEvents: {}",
+                    tier.as_str(),
+                    root.display()
+                );
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (count, hit_limit) =
+                watch_filtered_tree(&mut watcher, root, &cfg, &matcher_init, &router_init);
+            if count > 0 {
+                info!(
+                    "Watching [{}] root via inotify ({} dirs{}): {}",
+                    tier.as_str(),
+                    count,
+                    if hit_limit { ", watch limit reached" } else { "" },
+                    root.display()
+                );
+            } else {
+                warn!(
+                    "No directories watched for [{}] root {}",
+                    tier.as_str(),
+                    root.display()
+                );
+            }
+            if hit_limit {
+                break;
+            }
         }
     }
+
+    #[cfg(target_os = "macos")]
+    let _ = (matcher_init, router_init);
+
+    let watcher_arc = Arc::new(Mutex::new(Some(watcher)));
+    let watcher_for_thread = Arc::clone(&watcher_arc);
 
     // Per-tier debounce windows so Hot updates feel instantaneous while Warm batches smoothly
     let hot_debounce = Duration::from_millis(cfg.tiers.hot.debounce_ms.clamp(50, 5000));
@@ -74,7 +195,7 @@ pub fn start_watcher(db: Arc<Mutex<IndexDb>>, cfg: Config) -> Result<FsWatcherHa
 
         loop {
             if stop_rx.try_recv().is_ok() {
-                info!("FSEvents watcher stopping");
+                info!("Filesystem watcher stopping");
                 break;
             }
 
@@ -87,6 +208,15 @@ pub fn start_watcher(db: Arc<Mutex<IndexDb>>, cfg: Config) -> Result<FsWatcherHa
 
             match ev_rx.recv_timeout(timeout) {
                 Ok(Ok(event)) => {
+                    #[cfg(not(target_os = "macos"))]
+                    register_new_linux_dirs(
+                        &event,
+                        &watcher_for_thread,
+                        &cfg,
+                        &matcher,
+                        &router,
+                    );
+
                     ingest_notify_event(
                         event,
                         &cfg,
@@ -97,7 +227,7 @@ pub fn start_watcher(db: Arc<Mutex<IndexDb>>, cfg: Config) -> Result<FsWatcherHa
                     );
                 }
                 Ok(Err(err)) => {
-                    warn!("FSEvents watch error: {err}");
+                    warn!("Filesystem watch error: {err}");
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -112,12 +242,43 @@ pub fn start_watcher(db: Arc<Mutex<IndexDb>>, cfg: Config) -> Result<FsWatcherHa
                 }
             }
         }
+
+        #[cfg(target_os = "macos")]
+        let _ = watcher_for_thread;
     });
 
     Ok(FsWatcherHandle {
-        _watcher: watcher,
+        watcher: watcher_arc,
         stop_tx,
     })
+}
+
+/// On Linux (`inotify`), newly created or renamed directories need explicit watch registration
+/// since we register `NonRecursive` watches to avoid consuming descriptors on excluded trees.
+#[cfg(not(target_os = "macos"))]
+fn register_new_linux_dirs(
+    event: &Event,
+    watcher_arc: &Arc<Mutex<Option<RecommendedWatcher>>>,
+    cfg: &Config,
+    matcher: &ExclusionMatcher,
+    router: &TierRouter,
+) {
+    if !matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+    ) {
+        return;
+    }
+
+    for path in &event.paths {
+        if path.is_dir() && resolve_realtime_tier(path, cfg, matcher, router).is_some() {
+            if let Ok(mut guard) = watcher_arc.lock() {
+                if let Some(ref mut w) = *guard {
+                    let _ = watch_filtered_tree(w, path, cfg, matcher, router);
+                }
+            }
+        }
+    }
 }
 
 fn tier_slot(tier: IndexTier) -> usize {

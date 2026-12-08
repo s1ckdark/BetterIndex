@@ -1,4 +1,6 @@
-use anyhow::{Context, Result};
+#[cfg(target_os = "macos")]
+use anyhow::Context;
+use anyhow::Result;
 use betterindex::actions;
 use betterindex::config::{Config, expand_tilde};
 use betterindex::daemon::run_daemon;
@@ -21,7 +23,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "betterindex",
     version,
-    about = "Spotlight-fast macOS Hot/Warm/Cold file indexer, FSEvents change tracker, and MCP server"
+    about = "Spotlight-fast macOS & Linux Hot/Warm/Cold file indexer, real-time change tracker, and MCP server"
 )]
 struct Cli {
     /// Custom config file path (defaults to ~/.config/betterindex/config.toml)
@@ -68,7 +70,7 @@ impl From<CliTier> for IndexTier {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run the background indexing + FSEvents + tier scheduler + Unix socket daemon
+    /// Run the background indexing + real-time watcher + tier scheduler + Unix socket daemon
     Daemon {
         /// Skip initial scan on startup (only watch real-time events and periodic schedule)
         #[arg(long)]
@@ -125,21 +127,21 @@ enum Commands {
         #[arg(long)]
         full: bool,
     },
-    /// Open a file on macOS
+    /// Open a file with the OS default application (or a specified app)
     Open {
         path: String,
         #[arg(short, long)]
         app: Option<String>,
     },
-    /// Reveal a file or folder in macOS Finder
+    /// Reveal and select a file or folder in the file manager (Finder / Nautilus / Dolphin)
     Reveal { path: String },
     /// Open Terminal at a folder (or parent folder of a file)
     Terminal { path: String },
     /// Print ready-to-paste MCP client configuration JSON
     McpConfig,
-    /// Install a macOS LaunchAgent so betterindex daemon starts automatically on login
+    /// Install a login background service (macOS LaunchAgent / Linux systemd --user)
     InstallAgent,
-    /// Remove the macOS LaunchAgent
+    /// Remove the login background service (macOS LaunchAgent / Linux systemd --user)
     UninstallAgent,
 }
 
@@ -429,7 +431,10 @@ async fn main() -> Result<()> {
         }
         Commands::Reveal { path } => {
             let resolved = actions::reveal_in_finder(&path)?;
+            #[cfg(target_os = "macos")]
             println!("Revealed in Finder: {resolved}");
+            #[cfg(not(target_os = "macos"))]
+            println!("Revealed in file manager: {resolved}");
         }
         Commands::Terminal { path } => {
             let resolved = actions::open_in_terminal(&path)?;
@@ -470,6 +475,7 @@ fn format_timestamp(ts: i64) -> String {
         .unwrap_or_else(|| ts.to_string())
 }
 
+#[cfg(target_os = "macos")]
 fn launch_agent_plist_path() -> Result<PathBuf> {
     let home = dirs::home_dir().context("Could not resolve home directory")?;
     Ok(home
@@ -478,6 +484,7 @@ fn launch_agent_plist_path() -> Result<PathBuf> {
         .join("com.betterindex.daemon.plist"))
 }
 
+#[cfg(target_os = "macos")]
 fn install_launch_agent() -> Result<()> {
     let plist_path = launch_agent_plist_path()?;
     if let Some(parent) = plist_path.parent() {
@@ -533,6 +540,7 @@ fn install_launch_agent() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn uninstall_launch_agent() -> Result<()> {
     let plist_path = launch_agent_plist_path()?;
     if plist_path.exists() {
@@ -543,6 +551,103 @@ fn uninstall_launch_agent() -> Result<()> {
         println!("Removed LaunchAgent: {}", plist_path.display());
     } else {
         println!("LaunchAgent not installed.");
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn systemd_user_unit_path() -> Result<PathBuf> {
+    let base = dirs::config_dir().unwrap_or_else(|| {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".config")
+    });
+    Ok(base.join("systemd").join("user").join("betterindex.service"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_launch_agent() -> Result<()> {
+    let unit_path = systemd_user_unit_path()?;
+    if let Some(parent) = unit_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let exe = std::env::current_exe()?.to_string_lossy().to_string();
+    let cfg = Config::load_or_create(None)?;
+    let log_dir = cfg.ensure_data_dir()?;
+    let log_path = log_dir.join("daemon.log").to_string_lossy().to_string();
+
+    let escaped_exe = if exe.contains(' ') {
+        format!("\"{exe}\"")
+    } else {
+        exe
+    };
+
+    let unit = format!(
+        r#"[Unit]
+Description=BetterIndex Tiered File Indexer & MCP Daemon
+After=default.target
+
+[Service]
+Type=simple
+ExecStart={escaped_exe} daemon
+Restart=on-failure
+RestartSec=3
+StandardOutput=append:{log_path}
+StandardError=append:{log_path}
+
+[Install]
+WantedBy=default.target
+"#
+    );
+
+    std::fs::write(&unit_path, unit)?;
+
+    let reload = std::process::Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .output();
+    let enable = std::process::Command::new("systemctl")
+        .args(["--user", "enable", "--now", "betterindex.service"])
+        .output();
+
+    match (reload, enable) {
+        (Ok(_), Ok(out)) if out.status.success() => {
+            println!(
+                "Installed & started systemd user service: {}",
+                unit_path.display()
+            );
+        }
+        (_, Ok(out)) => {
+            println!(
+                "Wrote systemd user unit at {}, systemctl output: {}",
+                unit_path.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        _ => {
+            println!(
+                "Wrote systemd user unit at {} (systemctl --user not active in current session).",
+                unit_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn uninstall_launch_agent() -> Result<()> {
+    let unit_path = systemd_user_unit_path()?;
+    if unit_path.exists() {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "disable", "--now", "betterindex.service"])
+            .output();
+        std::fs::remove_file(&unit_path)?;
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .output();
+        println!("Removed systemd user service: {}", unit_path.display());
+    } else {
+        println!("systemd user service not installed.");
     }
     Ok(())
 }

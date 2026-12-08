@@ -178,7 +178,11 @@ impl McpServer {
                     "name": SERVER_NAME,
                     "version": SERVER_VERSION
                 },
-                "instructions": "BetterIndex provides Spotlight-speed tiered file indexing (ELK-style hot/warm/cold tiers with real-time FSEvents + periodic incremental/full schedules), Korean chosung & full-text FTS5 search across code, plain text, PDF, DOCX, XLSX, PPTX, HWPX, ODF, and RTF documents, real-time change tracking, and direct macOS actions to open files or reveal them in Finder."
+                "instructions": if cfg!(target_os = "macos") {
+                    "BetterIndex provides Spotlight-speed tiered file indexing (ELK-style hot/warm/cold tiers with real-time FSEvents + periodic incremental/full schedules), Korean chosung & full-text FTS5 search across code, plain text, PDF, DOCX, XLSX, PPTX, HWPX, ODF, and RTF documents, real-time change tracking, and direct macOS actions to open files or reveal them in Finder."
+                } else {
+                    "BetterIndex provides Spotlight-speed tiered file indexing (ELK-style hot/warm/cold tiers with real-time inotify + periodic incremental/full schedules), Korean chosung & full-text FTS5 search across code, plain text, PDF, DOCX, XLSX, PPTX, HWPX, ODF, and RTF documents, real-time change tracking, and direct desktop actions to open files, reveal them in the file manager, or open a terminal."
+                }
             }),
         )
     }
@@ -579,7 +583,11 @@ impl McpServer {
 
         Ok(json!({
             "daemon_running": false,
-            "message": "BetterIndex daemon is not running and index database has not been created yet. Run `betterindex daemon` or open BetterIndex.app."
+            "message": if cfg!(target_os = "macos") {
+                "BetterIndex daemon is not running and index database has not been created yet. Run `betterindex daemon` or open BetterIndex.app."
+            } else {
+                "BetterIndex daemon is not running and index database has not been created yet. Run `betterindex daemon` or start BetterIndex."
+            }
         }))
     }
 
@@ -610,7 +618,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "search_files",
-            "description": "Ultra-fast Spotlight-like search over indexed macOS files across Hot / Warm / Cold tiers. Matches filenames, paths, Korean chosung (초성), and full-text content of code, Markdown/text, PDF, DOCX, XLSX, PPTX, HWPX, ODF, and RTF documents.",
+            "description": "Ultra-fast Spotlight-like search over indexed local files across Hot / Warm / Cold tiers. Matches filenames, paths, Korean chosung (초성), and full-text content of code, Markdown/text, PDF, DOCX, XLSX, PPTX, HWPX, ODF, and RTF documents.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -670,7 +678,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "recent_changes",
-            "description": "List real-time file system changes (created, modified, renamed, deleted) tracked by macOS FSEvents across Hot/Warm tiers.",
+            "description": if cfg!(target_os = "macos") {
+                "List real-time file system changes (created, modified, renamed, deleted) tracked by macOS FSEvents across Hot/Warm tiers."
+            } else {
+                "List real-time file system changes (created, modified, renamed, deleted) tracked by Linux inotify across Hot/Warm tiers."
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -744,7 +756,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "open_file",
-            "description": "Open a file or folder directly on macOS with its default app or a specified application.",
+            "description": "Open a file or folder directly with the OS default app or a specified application.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -754,7 +766,11 @@ fn tool_definitions() -> Value {
                     },
                     "app": {
                         "type": "string",
-                        "description": "Optional macOS application name (e.g. 'Cursor', 'Visual Studio Code', 'Preview', 'Finder')."
+                        "description": if cfg!(target_os = "macos") {
+                            "Optional macOS application name (e.g. 'Cursor', 'Visual Studio Code', 'Preview', 'Finder')."
+                        } else {
+                            "Optional Linux command or .desktop app ID (e.g. 'code', 'cursor', 'evince', 'libreoffice')."
+                        }
                     }
                 },
                 "required": ["path"]
@@ -762,13 +778,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "reveal_in_finder",
-            "description": "Jump straight to a file or folder's location by opening Finder and highlighting it (`open -R`).",
+            "description": if cfg!(target_os = "macos") {
+                "Jump straight to a file or folder's location by opening Finder and highlighting it (`open -R`)."
+            } else {
+                "Jump straight to a file or folder's location by opening the file manager (Nautilus/Dolphin/Nemo) and highlighting it."
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Path to the file or folder to reveal in Finder."
+                        "description": "Path to the file or folder to reveal in the file manager."
                     }
                 },
                 "required": ["path"]
@@ -776,7 +796,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "open_in_terminal",
-            "description": "Open macOS Terminal.app at the target folder (or the parent folder if a file path is provided).",
+            "description": "Open a terminal window at the target folder (or the parent folder if a file path is provided).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

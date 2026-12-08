@@ -391,7 +391,7 @@ pub async fn run_daemon(config_path: Option<&Path>, skip_initial_scan: bool) -> 
             cleanup_runtime_files(&socket_path, &pid_path);
             res
         }
-        _ = tokio::signal::ctrl_c() => {
+        _ = wait_for_shutdown_signal() => {
             info!("Received shutdown signal, cleaning up...");
             scheduler_handle.abort();
             if let Some(w) = state.watcher.lock().unwrap().take() {
@@ -403,6 +403,28 @@ pub async fn run_daemon(config_path: Option<&Path>, skip_initial_scan: bool) -> 
     };
     drop(lock_file);
     res
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn cleanup_runtime_files(socket_path: &Path, pid_path: &Path) {

@@ -14,7 +14,7 @@ pub struct TierConfig {
     #[serde(default)]
     pub roots: Vec<PathBuf>,
 
-    /// Whether macOS FSEvents real-time watching is enabled for this tier.
+    /// Whether real-time filesystem watching (macOS FSEvents / Linux inotify) is enabled for this tier.
     #[serde(default)]
     pub realtime_watch: bool,
 
@@ -175,7 +175,8 @@ pub struct Config {
     #[serde(default = "default_debounce_ms")]
     pub watcher_debounce_ms: u64,
 
-    /// Custom data directory override (DB, Unix socket, PID). Defaults to ~/Library/Application Support/BetterIndex.
+    /// Custom data directory override (DB, Unix socket, PID).
+    /// Defaults to ~/Library/Application Support/BetterIndex (macOS) or ~/.local/share/BetterIndex (Linux).
     #[serde(default)]
     pub data_dir: Option<PathBuf>,
 }
@@ -282,6 +283,19 @@ pub fn default_exclude_patterns() -> Vec<String> {
         "*.xcodeproj/project.xcworkspace/xcuserdata",
         "*.photoslibrary",
         "*.musiclibrary",
+        // Linux desktop, Snap/Flatpak, browser & virtual filesystem noise
+        "snap",
+        ".var",
+        ".flatpak",
+        ".steam",
+        ".wine",
+        ".mozilla",
+        ".thunderbird",
+        ".gvfs",
+        "gvfs",
+        "lost+found",
+        ".Trash-*",
+        "*.AppImage",
     ]
     .into_iter()
     .map(String::from)
@@ -311,10 +325,15 @@ impl Config {
         }
         dirs::data_local_dir()
             .unwrap_or_else(|| {
-                dirs::home_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join("Library")
-                    .join("Application Support")
+                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+                #[cfg(target_os = "macos")]
+                {
+                    home.join("Library").join("Application Support")
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    home.join(".local").join("share")
+                }
             })
             .join("BetterIndex")
     }

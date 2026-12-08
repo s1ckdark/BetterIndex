@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Name=BetterIndex
+GenericName=Fast File Indexer & Quick Launcher
+Comment=Spotlight-fast tiered file indexer, real-time watcher, quick launcher, and MCP server
+Comment[ko]=초고속 티어 파일 인덱서, 실시간 감시, 퀵 런처 및 MCP 서버
+Exec=betterindex-app --toggle
+Icon=com.betterindex.app
+Terminal=false
+Categories=Utility;FileTools;
+Keywords=search;spotlight;files;index;launcher;mcp;
+StartupNotify=false
+StartupWMClass=com.betterindex.app
+Actions=Settings;Recent;
+
+[Desktop Action Settings]
+Name=Settings
+Name[ko]=설정
+Exec=betterindex-app --settings
+
+[Desktop Action Recent]
+Name=Recent Changes
+Name[ko]=최근 변경
+Exec=betterindex-app --recent
