@@ -176,7 +176,32 @@ fn load_css() {
     }
 }
 
+fn print_help() {
+    println!(
+        "BetterIndex Linux Desktop App (GTK4 + libadwaita)\n\n\
+         Usage: betterindex-app [OPTIONS]\n\n\
+         Options:\n\
+           --toggle      Toggle the Quick Launcher window (bind to GNOME shortcut)\n\
+           --settings    Open the Settings window\n\
+           --recent      Open the Quick Launcher in Recent Changes mode\n\
+           --background  Start minimized to system tray (for login autostart)\n\
+           --quit        Quit the running BetterIndex app\n\
+           -v, --version Print version\n\
+           -h, --help    Print this help message"
+    );
+}
+
 fn main() -> glib::ExitCode {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return glib::ExitCode::SUCCESS;
+    }
+    if raw_args.iter().any(|a| a == "--version" || a == "-v") {
+        println!("betterindex-app {}", env!("CARGO_PKG_VERSION"));
+        return glib::ExitCode::SUCCESS;
+    }
+
     let app = adw::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
@@ -425,16 +450,7 @@ fn main() -> glib::ExitCode {
             let has = |flag: &str| args.iter().any(|a| a == flag);
 
             if has("--help") || has("-h") {
-                println!(
-                    "BetterIndex Linux Desktop App (GTK4 + libadwaita)\n\n\
-                     Usage: betterindex-app [OPTIONS]\n\n\
-                     Options:\n\
-                       --toggle      Toggle the Quick Launcher window (bind to GNOME shortcut)\n\
-                       --settings    Open the Settings window\n\
-                       --recent      Open the Quick Launcher in Recent Changes mode\n\
-                       --background  Start minimized to system tray (for login autostart)\n\
-                       --quit        Quit the running BetterIndex app\n"
-                );
+                print_help();
                 return glib::ExitCode::SUCCESS.into();
             }
 
