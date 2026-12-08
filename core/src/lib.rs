@@ -1,0 +1,11 @@
+pub mod actions;
+pub mod config;
+pub mod daemon;
+pub mod db;
+pub mod extract;
+pub mod indexer;
+pub mod ipc;
+pub mod mcp;
+pub mod models;
+pub mod text;
+pub mod watcher;
