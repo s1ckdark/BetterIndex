@@ -1,31 +1,40 @@
-use crate::config::{Config, TierRouter};
+use crate::config::{Config, TierRouter, expand_tilde};
 use crate::db::{ExistingFileMeta, IndexDb, UpsertRecord};
 use crate::extract::{classify_document, extract_document_text};
 use crate::models::{IndexTier, SyncMode};
+use crate::security::is_sensitive_path;
 use anyhow::Result;
 use chrono::Utc;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
+use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "macos")]
 use std::os::macos::fs::MetadataExt as MacosMetadataExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tracing::{debug, info, warn};
 
-/// Fast path/directory exclusion matcher combining user patterns and unconditional self-data exclusion.
+/// Fast path/directory exclusion matcher combining user patterns with unconditional exclusion of
+/// sensitive paths and BetterIndex's own data.
 #[derive(Clone)]
 pub struct ExclusionMatcher {
     exact_names: Vec<String>,
     glob_set: GlobSet,
-    data_dirs: Vec<PathBuf>,
+    /// Own data directories, plus roots that are symlinks to a sensitive or own-data location.
+    forbidden_trees: Vec<PathBuf>,
 }
 
 impl ExclusionMatcher {
     pub fn from_config(cfg: &Config) -> Self {
+        Self::with_extra_roots(cfg, &[])
+    }
+
+    /// Like `from_config`, also covering ad-hoc scan roots that are not part of the configuration.
+    pub fn with_extra_roots(cfg: &Config, extra_roots: &[PathBuf]) -> Self {
         let mut exact_names = Vec::new();
         let mut builder = GlobSetBuilder::new();
 
@@ -34,7 +43,8 @@ impl ExclusionMatcher {
             if pat.is_empty() {
                 continue;
             }
-            if !pat.contains('*') && !pat.contains('?') && !pat.contains('/') && !pat.contains('[') {
+            if !pat.contains('*') && !pat.contains('?') && !pat.contains('/') && !pat.contains('[')
+            {
                 exact_names.push(pat.to_string());
             } else {
                 if let Ok(g) = Glob::new(pat) {
@@ -51,23 +61,53 @@ impl ExclusionMatcher {
             .unwrap_or_else(|_| GlobSetBuilder::new().build().unwrap());
 
         let data_dir = cfg.resolved_data_dir();
-        let mut data_dirs = vec![data_dir.clone()];
-        if let Ok(canon) = fs::canonicalize(&data_dir) {
-            if canon != data_dir {
-                data_dirs.push(canon);
+        let canonical_data_dir = fs::canonicalize(&data_dir).unwrap_or_else(|_| data_dir.clone());
+        let mut forbidden_trees = vec![data_dir.clone()];
+        if canonical_data_dir != data_dir {
+            forbidden_trees.push(canonical_data_dir.clone());
+        }
+
+        // Walks do not follow links, so a root is the only place where a path can hide its target.
+        let configured_roots = IndexTier::ALL
+            .into_iter()
+            .flat_map(|t| &cfg.tiers.get(t).roots)
+            .chain(&cfg.roots)
+            .chain(extra_roots);
+        for root in configured_roots {
+            let root = expand_tilde(root);
+            let Ok(canon) = fs::canonicalize(&root) else {
+                continue;
+            };
+            if canon == root {
+                continue;
+            }
+            if is_sensitive_path(&canon) || canon.starts_with(&canonical_data_dir) {
+                forbidden_trees.push(root);
+            } else if let Ok(rel) = canonical_data_dir.strip_prefix(&canon) {
+                forbidden_trees.push(root.join(rel));
             }
         }
 
         Self {
             exact_names,
             glob_set,
-            data_dirs,
+            forbidden_trees,
         }
     }
 
+    /// Exclusions that hold whatever the configuration says, even for an explicit root: sensitive
+    /// paths and our own SQLite DB / socket / logs (which would cause watcher feedback loops).
+    pub fn is_forbidden(&self, path: &Path) -> bool {
+        self.forbidden_trees.iter().any(|d| path.starts_with(d)) || is_sensitive_path(path)
+    }
+
+    /// Whether a user glob matches `path` as a whole, ignoring its individual components.
+    pub(crate) fn matches_glob(&self, path: &Path) -> bool {
+        self.glob_set.is_match(path)
+    }
+
     pub fn is_excluded(&self, path: &Path) -> bool {
-        // Never index our own SQLite DB / socket / logs to prevent infinite watcher feedback loops
-        if self.data_dirs.iter().any(|d| path.starts_with(d)) {
+        if self.is_forbidden(path) {
             return true;
         }
 
@@ -82,7 +122,7 @@ impl ExclusionMatcher {
             }
         }
 
-        self.glob_set.is_match(path)
+        self.matches_glob(path)
     }
 }
 
@@ -125,6 +165,7 @@ impl Drop for FlagResetGuard {
 pub struct ScanSummary {
     pub scanned: u64,
     pub updated: u64,
+    /// Entries this scan did not write, including those already written by a newer generation.
     pub unchanged: u64,
     pub pruned: u64,
     pub duration_ms: u64,
@@ -155,6 +196,9 @@ pub fn build_record_from_path(
     existing: Option<&ExistingFileMeta>,
     force_full: bool,
 ) -> Option<UpsertRecord> {
+    if is_sensitive_path(path) {
+        return None; // before anything is read
+    }
     let meta = fs::symlink_metadata(path).ok()?;
     let file_type = meta.file_type();
     if file_type.is_symlink() {
@@ -253,7 +297,8 @@ pub fn scan_tier(
     if !tier_cfg.enabled || roots.is_empty() {
         let pruned = {
             let mut db_guard = db.lock().unwrap();
-            db_guard.prune_orphaned_tier_entries(tier, &roots)? as u64
+            let scan_gen = db_guard.begin_tier_scan(tier)?;
+            db_guard.prune_orphaned_tier_entries(tier, &roots, scan_gen)? as u64
         };
         return Ok(ScanSummary {
             pruned,
@@ -264,7 +309,7 @@ pub fn scan_tier(
 
     let use_full_validation = force_full || tier_cfg.sync_mode == SyncMode::PeriodicFull;
     let router = Arc::new(cfg.tier_router());
-    let summary = scan_roots_for_tier(
+    let (scan_gen, summary) = scan_roots_for_tier(
         db,
         cfg,
         &roots,
@@ -277,7 +322,7 @@ pub fn scan_tier(
     // Prune entries previously tagged for this tier outside its current active roots
     let extra_pruned = {
         let mut db_guard = db.lock().unwrap();
-        db_guard.prune_orphaned_tier_entries(tier, &roots)? as u64
+        db_guard.prune_orphaned_tier_entries(tier, &roots, scan_gen)? as u64
     };
 
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -347,7 +392,7 @@ pub fn scan_specific_path(
     let _guard = FlagResetGuard(flag);
 
     let started = Instant::now();
-    let summary = scan_roots_for_tier(
+    let (_, summary) = scan_roots_for_tier(
         db,
         cfg,
         &[path.to_path_buf()],
@@ -369,6 +414,25 @@ pub fn scan_specific_path(
     })
 }
 
+/// Path a walk error refers to, if known.
+fn walk_error_path(err: &ignore::Error) -> Option<&Path> {
+    match err {
+        ignore::Error::WithPath { path, .. } => Some(path),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+            walk_error_path(err)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `path`, found under `root`, is at or below a more specific root in `roots`.
+fn has_nested_root(path: &Path, root: &Path, roots: &HashSet<&Path>) -> bool {
+    path.ancestors()
+        .take_while(|a| *a != root)
+        .any(|a| roots.contains(a))
+}
+
+/// Begin a new scan generation for `tier` and scan `roots` with it, returning both.
 fn scan_roots_for_tier(
     db: &Arc<Mutex<IndexDb>>,
     cfg: &Config,
@@ -377,13 +441,12 @@ fn scan_roots_for_tier(
     router: Option<Arc<TierRouter>>,
     force_full: bool,
     progress: &ScanProgress,
-) -> Result<ScanSummary> {
+) -> Result<(i64, ScanSummary)> {
     let started = Instant::now();
-    let matcher = Arc::new(ExclusionMatcher::from_config(cfg));
-    let scan_gen = {
-        let guard = db.lock().unwrap();
-        guard.next_scan_gen()?
-    };
+    let scan_gen = db.lock().unwrap().begin_tier_scan(tier)?;
+    let matcher = Arc::new(ExclusionMatcher::with_extra_roots(cfg, roots));
+    let explicit_roots: HashSet<&Path> = roots.iter().map(PathBuf::as_path).collect();
+    let mut unreadable: HashSet<PathBuf> = HashSet::new();
 
     let mut total_scanned = 0u64;
     let mut total_updated = 0u64;
@@ -391,6 +454,11 @@ fn scan_roots_for_tier(
     let mut total_pruned = 0u64;
 
     for root in roots {
+        if matcher.is_forbidden(root) {
+            warn!("Skipping protected root: {}", root.display());
+            total_pruned += db.lock().unwrap().delete_path_tree(root)? as u64;
+            continue;
+        }
         if !root.exists() {
             warn!("Skipping non-existent root: {}", root.display());
             continue;
@@ -403,54 +471,55 @@ fn scan_roots_for_tier(
         });
 
         enum WorkItem {
-            Upsert(UpsertRecord),
+            /// Record to write plus the ID it had in the snapshot, if any.
+            Upsert(UpsertRecord, Option<i64>),
             Unchanged(i64),
+            /// Subtree that could not be read, so its missing entries prove nothing.
+            Unreadable(PathBuf),
         }
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<WorkItem>(2048);
 
         let db_writer = Arc::clone(db);
-        let writer_handle = std::thread::spawn(move || -> Result<(u64, u64)> {
+        let writer_handle = std::thread::spawn(move || -> Result<_> {
+            let mut seen: HashSet<i64> = HashSet::new();
             let mut upserts = Vec::with_capacity(1000);
-            let mut unchanged_ids = Vec::with_capacity(2000);
+            let mut failed = Vec::new();
             let mut updated_cnt = 0u64;
             let mut unchanged_cnt = 0u64;
+            let mut skipped_cnt = 0u64;
+
+            let mut flush = |batch: &mut Vec<UpsertRecord>| -> Result<()> {
+                let mut guard = db_writer.lock().unwrap();
+                let written = guard.upsert_batch_counted(batch, Some(scan_gen))?;
+                updated_cnt += written as u64;
+                skipped_cnt += (batch.len() - written) as u64;
+                batch.clear();
+                Ok(())
+            };
 
             for item in rx {
                 match item {
-                    WorkItem::Upsert(rec) => {
+                    WorkItem::Upsert(rec, prev_id) => {
+                        seen.extend(prev_id);
                         upserts.push(rec);
                         if upserts.len() >= 1000 {
-                            let mut guard = db_writer.lock().unwrap();
-                            guard.upsert_batch(&upserts, Some(scan_gen))?;
-                            updated_cnt += upserts.len() as u64;
-                            upserts.clear();
+                            flush(&mut upserts)?;
                         }
                     }
                     WorkItem::Unchanged(id) => {
-                        unchanged_ids.push(id);
-                        if unchanged_ids.len() >= 2000 {
-                            let mut guard = db_writer.lock().unwrap();
-                            guard.mark_scan_gen_batch(&unchanged_ids, scan_gen)?;
-                            unchanged_cnt += unchanged_ids.len() as u64;
-                            unchanged_ids.clear();
-                        }
+                        seen.insert(id);
+                        unchanged_cnt += 1;
                     }
+                    WorkItem::Unreadable(path) => failed.push(path),
                 }
             }
 
             if !upserts.is_empty() {
-                let mut guard = db_writer.lock().unwrap();
-                guard.upsert_batch(&upserts, Some(scan_gen))?;
-                updated_cnt += upserts.len() as u64;
-            }
-            if !unchanged_ids.is_empty() {
-                let mut guard = db_writer.lock().unwrap();
-                guard.mark_scan_gen_batch(&unchanged_ids, scan_gen)?;
-                unchanged_cnt += unchanged_ids.len() as u64;
+                flush(&mut upserts)?;
             }
 
-            Ok((updated_cnt, unchanged_cnt))
+            Ok((updated_cnt, unchanged_cnt + skipped_cnt, seen, failed))
         });
 
         let matcher_filter = Arc::clone(&matcher);
@@ -495,9 +564,20 @@ fn scan_roots_for_tier(
             let cfg = Arc::clone(&cfg_arc);
             let counter = Arc::clone(&progress_counter);
 
+            // A failed send means the writer stopped on an error, which is returned after the walk.
+            let send = move |item| match tx.send(item) {
+                Ok(()) => ignore::WalkState::Continue,
+                Err(_) => ignore::WalkState::Quit,
+            };
+
             Box::new(move |entry_res| {
-                let Ok(entry) = entry_res else {
-                    return ignore::WalkState::Continue;
+                let entry = match entry_res {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        debug!("Walk error under {}: {err}", root.display());
+                        let path = walk_error_path(&err).unwrap_or(root);
+                        return send(WorkItem::Unreadable(path.to_path_buf()));
+                    }
                 };
                 let path = entry.path();
                 let path_str = path.to_string_lossy();
@@ -521,9 +601,10 @@ fn scan_roots_for_tier(
                                 .unwrap_or(false);
                             // If extraction was already attempted at this mtime (even if a scanned PDF had no text),
                             // avoid re-extracting on incremental sweeps until the file changes.
-                            let needs_content_clear = !eligible_for_content && prev_meta.content_indexed;
-                            let needs_text_extraction = eligible_for_content
-                                && prev_meta.content_mtime != mtime;
+                            let needs_content_clear =
+                                !eligible_for_content && prev_meta.content_indexed;
+                            let needs_text_extraction =
+                                eligible_for_content && prev_meta.content_mtime != mtime;
 
                             if tier_matches
                                 && prev_meta.mtime == mtime
@@ -532,8 +613,7 @@ fn scan_roots_for_tier(
                                 && !needs_text_extraction
                             {
                                 counter.fetch_add(1, Ordering::Relaxed);
-                                let _ = tx.send(WorkItem::Unchanged(prev_meta.id));
-                                return ignore::WalkState::Continue;
+                                return send(WorkItem::Unchanged(prev_meta.id));
                             }
                         }
                     }
@@ -541,21 +621,49 @@ fn scan_roots_for_tier(
 
                 if let Some(record) = build_record_from_path(path, &cfg, tier, prev, force_full) {
                     counter.fetch_add(1, Ordering::Relaxed);
-                    let _ = tx.send(WorkItem::Upsert(record));
+                    return send(WorkItem::Upsert(record, prev.map(|m| m.id)));
                 }
-                ignore::WalkState::Continue
+                // Symlinks are skipped on purpose; any other failure to stat is not a deletion.
+                match fs::symlink_metadata(path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        send(WorkItem::Unreadable(path.to_path_buf()))
+                    }
+                    _ => ignore::WalkState::Continue,
+                }
             })
         });
 
         drop(tx);
-        let (updated_cnt, unchanged_cnt) = writer_handle
+        let (updated_cnt, unchanged_cnt, seen, failed) = writer_handle
             .join()
             .expect("Indexer writer thread panicked")?;
 
-        let pruned = {
-            let mut guard = db.lock().unwrap();
-            guard.prune_stale_under_root(root, scan_gen, tier)? as u64
-        };
+        if !failed.is_empty() {
+            warn!(
+                "{} unreadable path(s) under {}; keeping their indexed entries",
+                failed.len(),
+                root.display()
+            );
+            unreadable.extend(failed);
+        }
+
+        // Entries of a more specific root are left to that root's own scan: this walk may exclude it.
+        let candidates: Vec<(i64, i64)> = existing_map
+            .iter()
+            .filter(|(path, meta)| {
+                meta.tier == tier
+                    && meta.scan_gen < scan_gen
+                    && !seen.contains(&meta.id)
+                    && !has_nested_root(Path::new(path), root, &explicit_roots)
+                    && (unreadable.is_empty()
+                        || !Path::new(path).ancestors().any(|a| unreadable.contains(a)))
+            })
+            .map(|(_, meta)| (meta.id, meta.scan_gen))
+            .collect();
+        let pruned = db
+            .lock()
+            .unwrap()
+            .prune_unseen(&candidates, tier, scan_gen)? as u64;
 
         total_updated += updated_cnt;
         total_unchanged += unchanged_cnt;
@@ -563,11 +671,12 @@ fn scan_roots_for_tier(
         total_pruned += pruned;
     }
 
-    Ok(ScanSummary {
+    let summary = ScanSummary {
         scanned: total_scanned,
         updated: total_updated,
         unchanged: total_unchanged,
         pruned: total_pruned,
         duration_ms: started.elapsed().as_millis() as u64,
-    })
+    };
+    Ok((scan_gen, summary))
 }

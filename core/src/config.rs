@@ -1,4 +1,5 @@
 use crate::models::{IndexTier, SyncMode};
+use crate::private_fs;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -434,25 +435,33 @@ impl Config {
             .unwrap_or_else(Self::default_config_path);
 
         if config_path.exists() {
-            let raw = fs::read_to_string(&config_path)
-                .with_context(|| format!("Failed to read config at {}", config_path.display()))?;
-            let has_tiers_section = raw.contains("[tiers");
-            let mut cfg: Config = toml::from_str(&raw)
-                .with_context(|| format!("Failed to parse config at {}", config_path.display()))?;
-
-            // Migrate legacy v0.1 flat `roots` into tiers if `[tiers]` was absent
-            if !has_tiers_section && !cfg.roots.is_empty() {
-                cfg.tiers.hot.roots.clear();
-                cfg.tiers.warm.roots = cfg.roots.clone();
-                cfg.tiers.cold.roots.clear();
-                cfg.roots.clear();
-            }
-            Ok(cfg)
+            Self::load(&config_path)
         } else {
             let cfg = Config::default();
             cfg.save(Some(&config_path))?;
             Ok(cfg)
         }
+    }
+
+    /// Load an existing config file, restricting it to its owner when it is a regular file of ours.
+    pub fn load(config_path: &Path) -> Result<Self> {
+        if let Err(e) = private_fs::tighten_existing_file(config_path) {
+            tracing::warn!("Could not restrict config permissions: {e}");
+        }
+        let raw = fs::read_to_string(config_path)
+            .with_context(|| format!("Failed to read config at {}", config_path.display()))?;
+        let has_tiers_section = raw.contains("[tiers");
+        let mut cfg: Config = toml::from_str(&raw)
+            .with_context(|| format!("Failed to parse config at {}", config_path.display()))?;
+
+        // Migrate legacy v0.1 flat `roots` into tiers if `[tiers]` was absent
+        if !has_tiers_section && !cfg.roots.is_empty() {
+            cfg.tiers.hot.roots.clear();
+            cfg.tiers.warm.roots = cfg.roots.clone();
+            cfg.tiers.cold.roots.clear();
+            cfg.roots.clear();
+        }
+        Ok(cfg)
     }
 
     pub fn save(&self, path: Option<&Path>) -> Result<()> {
@@ -461,18 +470,18 @@ impl Config {
             .unwrap_or_else(Self::default_config_path);
 
         if let Some(parent) = config_path.parent() {
-            fs::create_dir_all(parent)
+            private_fs::ensure_private_dir(parent)
                 .with_context(|| format!("Failed to create config dir {}", parent.display()))?;
         }
         let rendered = toml::to_string_pretty(self).context("Failed to serialize config")?;
-        fs::write(&config_path, rendered)
+        private_fs::replace_private_file(&config_path, rendered.as_bytes())
             .with_context(|| format!("Failed to write config at {}", config_path.display()))?;
         Ok(())
     }
 
     pub fn ensure_data_dir(&self) -> Result<PathBuf> {
         let dir = self.resolved_data_dir();
-        fs::create_dir_all(&dir)
+        private_fs::ensure_private_dir(&dir)
             .with_context(|| format!("Failed to create data dir {}", dir.display()))?;
         Ok(dir)
     }

@@ -1,6 +1,7 @@
 use crate::text::{extract_text_content, is_text_indexable_path, normalize_nfc};
-use quick_xml::Reader;
-use quick_xml::events::Event;
+use quick_xml::escape::resolve_xml_entity;
+use quick_xml::events::{BytesRef, Event};
+use quick_xml::{Reader, XmlVersion};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
@@ -140,8 +141,9 @@ fn extract_pdf_text(path: &Path, max_output_bytes: usize) -> Option<String> {
         let c_path = CString::new(path_str).ok()?;
 
         let _guard = PDFKIT_LOCK.lock().ok()?;
-        let raw_ptr =
-            unsafe { betterindex_extract_pdf_text(c_path.as_ptr(), max_output_bytes, MAX_PDF_PAGES) };
+        let raw_ptr = unsafe {
+            betterindex_extract_pdf_text(c_path.as_ptr(), max_output_bytes, MAX_PDF_PAGES)
+        };
         if raw_ptr.is_null() {
             return None;
         }
@@ -162,11 +164,7 @@ fn extract_pdf_text_linux(path: &Path, max_output_bytes: usize) -> Option<String
     use std::process::{Command, Stdio};
 
     let page_limit = MAX_PDF_PAGES.to_string();
-    let safe_path = if path
-        .to_str()
-        .map(|s| s.starts_with('-'))
-        .unwrap_or(false)
-    {
+    let safe_path = if path.to_str().map(|s| s.starts_with('-')).unwrap_or(false) {
         Path::new(".").join(path)
     } else {
         path.to_path_buf()
@@ -334,6 +332,8 @@ fn extract_xml_text_by_tags(
 ) {
     let mut reader = Reader::from_reader(xml_bytes);
     reader.config_mut().trim_text(false);
+    // A stray `&` must not abort extraction of the rest of the document.
+    reader.config_mut().allow_dangling_amp = true;
     let mut buf = Vec::with_capacity(1024);
     let mut inside_text_depth: usize = 0;
 
@@ -354,7 +354,10 @@ fn extract_xml_text_by_tags(
                 if text_tags.iter().any(|t| *t == local.as_ref()) {
                     inside_text_depth = inside_text_depth.saturating_sub(1);
                 }
-                if break_tags.iter().any(|t| *t == local.as_ref()) && !out.ends_with('\n') && !out.is_empty() {
+                if break_tags.iter().any(|t| *t == local.as_ref())
+                    && !out.ends_with('\n')
+                    && !out.is_empty()
+                {
                     out.push('\n');
                 }
             }
@@ -368,9 +371,14 @@ fn extract_xml_text_by_tags(
             }
             Ok(Event::Text(ref e)) => {
                 if inside_text_depth > 0 {
-                    if let Ok(decoded) = e.unescape() {
+                    if let Ok(decoded) = e.decode() {
                         append_truncated(out, &decoded, max_bytes);
                     }
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if inside_text_depth > 0 {
+                    append_xml_reference(out, e, max_bytes);
                 }
             }
             Ok(Event::CData(ref e)) => {
@@ -396,7 +404,7 @@ fn extract_docx_text(path: &Path, max_bytes: usize) -> Option<String> {
     let mut has_main = false;
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index(i) {
-            let name = entry.name();
+            let Ok(name) = entry.name() else { continue };
             if name == "word/document.xml" {
                 has_main = true;
             } else if (name.starts_with("word/header")
@@ -448,7 +456,7 @@ fn extract_xlsx_text(path: &Path, max_bytes: usize) -> Option<String> {
                 {
                     for attr in e.attributes().flatten() {
                         if attr.key.local_name().as_ref() == b"name" {
-                            if let Ok(val) = attr.unescape_value() {
+                            if let Ok(val) = attr.normalized_value(XmlVersion::Implicit1_0) {
                                 append_truncated(&mut out, &val, max_bytes);
                                 out.push(' ');
                             }
@@ -473,7 +481,7 @@ fn extract_xlsx_text(path: &Path, max_bytes: usize) -> Option<String> {
     let mut sheet_entries: Vec<String> = Vec::new();
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index(i) {
-            let name = entry.name();
+            let Ok(name) = entry.name() else { continue };
             if name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml") {
                 sheet_entries.push(name.to_string());
             }
@@ -495,6 +503,7 @@ fn extract_xlsx_text(path: &Path, max_bytes: usize) -> Option<String> {
 
 fn extract_xlsx_sheet_inline_and_numbers(xml_bytes: &[u8], out: &mut String, max_bytes: usize) {
     let mut reader = Reader::from_reader(xml_bytes);
+    reader.config_mut().allow_dangling_amp = true;
     let mut buf = Vec::with_capacity(1024);
     let mut cell_is_shared_str = false;
     let mut in_inline_t = false;
@@ -512,7 +521,8 @@ fn extract_xlsx_sheet_inline_and_numbers(xml_bytes: &[u8], out: &mut String, max
                     b"c" => {
                         cell_is_shared_str = false;
                         for attr in e.attributes().flatten() {
-                            if attr.key.local_name().as_ref() == b"t" && attr.value.as_ref() == b"s" {
+                            if attr.key.local_name().as_ref() == b"t" && attr.value.as_ref() == b"s"
+                            {
                                 cell_is_shared_str = true;
                             }
                         }
@@ -549,7 +559,15 @@ fn extract_xlsx_sheet_inline_and_numbers(xml_bytes: &[u8], out: &mut String, max
                 }
             }
             Ok(Event::Text(ref e)) if in_inline_t || in_value_v => {
-                if let Ok(decoded) = e.unescape() {
+                if let Ok(decoded) = e.decode() {
+                    append_truncated(out, &decoded, max_bytes);
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) if in_inline_t || in_value_v => {
+                append_xml_reference(out, e, max_bytes);
+            }
+            Ok(Event::CData(ref e)) if in_inline_t || in_value_v => {
+                if let Ok(decoded) = e.decode() {
                     append_truncated(out, &decoded, max_bytes);
                 }
             }
@@ -567,8 +585,9 @@ fn extract_pptx_text(path: &Path, max_bytes: usize) -> Option<String> {
     let mut targets: Vec<String> = Vec::new();
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index(i) {
-            let name = entry.name();
-            if (name.starts_with("ppt/slides/slide") || name.starts_with("ppt/notesSlides/notesSlide"))
+            let Ok(name) = entry.name() else { continue };
+            if (name.starts_with("ppt/slides/slide")
+                || name.starts_with("ppt/notesSlides/notesSlide"))
                 && name.ends_with(".xml")
             {
                 targets.push(name.to_string());
@@ -600,7 +619,7 @@ fn extract_hwpx_text(path: &Path, max_bytes: usize) -> Option<String> {
     let mut sections: Vec<String> = Vec::new();
     for i in 0..archive.len() {
         if let Ok(entry) = archive.by_index(i) {
-            let name = entry.name();
+            let Ok(name) = entry.name() else { continue };
             let lower = name.to_ascii_lowercase();
             if (lower.starts_with("contents/section") || lower.starts_with("contents/masterpage"))
                 && lower.ends_with(".xml")
@@ -633,7 +652,13 @@ fn extract_odf_text(path: &Path, max_bytes: usize) -> Option<String> {
     let mut archive = ZipArchive::new(file).ok()?;
     let xml = read_zip_entry_limited(&mut archive, "content.xml")?;
     let mut out = String::new();
-    extract_xml_text_by_tags(&xml, &[b"p", b"h", b"span"], &[b"p", b"h", b"table-row"], &mut out, max_bytes);
+    extract_xml_text_by_tags(
+        &xml,
+        &[b"p", b"h", b"span"],
+        &[b"p", b"h", b"table-row"],
+        &mut out,
+        max_bytes,
+    );
     Some(out)
 }
 
@@ -700,7 +725,13 @@ fn extract_rtf_text(path: &Path, max_bytes: usize) -> Option<String> {
 
                     if matches!(
                         word.as_str(),
-                        "fonttbl" | "colortbl" | "stylesheet" | "info" | "pict" | "header" | "footer"
+                        "fonttbl"
+                            | "colortbl"
+                            | "stylesheet"
+                            | "info"
+                            | "pict"
+                            | "header"
+                            | "footer"
                     ) {
                         if skip_depth == 0 {
                             skip_depth = brace_depth;
@@ -744,6 +775,19 @@ fn extract_rtf_text(path: &Path, max_bytes: usize) -> Option<String> {
     }
 
     Some(out)
+}
+
+/// Append a `&name;` / `&#N;` reference, which quick-xml reports separately from the text around it.
+/// References that cannot be resolved are kept verbatim so the sentence stays intact.
+fn append_xml_reference(out: &mut String, reference: &BytesRef<'_>, max_bytes: usize) {
+    if let Ok(Some(ch)) = reference.resolve_char_ref() {
+        append_truncated(out, ch.encode_utf8(&mut [0; 4]), max_bytes);
+    } else if let Ok(name) = reference.decode() {
+        match resolve_xml_entity(&name) {
+            Some(resolved) => append_truncated(out, resolved, max_bytes),
+            None => append_truncated(out, &format!("&{name};"), max_bytes),
+        }
+    }
 }
 
 fn append_truncated(out: &mut String, piece: &str, max_bytes: usize) {

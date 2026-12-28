@@ -21,6 +21,7 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$ROOT_DIR/app/.build/release/BetterIndexApp" "$MACOS_DIR/BetterIndexApp"
 cp "$ROOT_DIR/core/target/release/betterindex" "$MACOS_DIR/betterindex"
 chmod +x "$MACOS_DIR/BetterIndexApp" "$MACOS_DIR/betterindex"
+cp "$ROOT_DIR/app/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 
 cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -33,6 +34,8 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
     <string>BetterIndex</string>
     <key>CFBundleExecutable</key>
     <string>BetterIndexApp</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon.icns</string>
     <key>CFBundleIdentifier</key>
     <string>com.betterindex.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -58,7 +61,10 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
 EOF
 
 echo "==> [4/4] Ad-hoc code signing BetterIndex.app..."
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+if ! codesign --force --deep --sign - "$APP_BUNDLE"; then
+    echo "error: ad-hoc code signing failed for $APP_BUNDLE" >&2
+    exit 1
+fi
 
 echo ""
 echo "Done! Built: $APP_BUNDLE"

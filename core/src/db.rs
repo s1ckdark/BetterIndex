@@ -3,13 +3,15 @@ use crate::models::{
     ChangeEvent, ChangeKind, FileInfo, IndexTier, RecentChangesQuery, SearchHit, SearchMode,
     SearchQuery, SearchResponse,
 };
+use crate::private_fs;
+use crate::security::{SENSITIVE_RULES_VERSION, is_sensitive_path};
 use crate::text::{
     build_trigram_fts_query, build_unicode61_fts_query, extract_chosung, is_chosung_query,
     normalize_nfc, normalize_search, tokenize_query,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -37,6 +39,7 @@ pub struct ExistingFileMeta {
     pub tier: IndexTier,
     pub content_indexed: bool,
     pub content_mtime: i64,
+    pub scan_gen: i64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -68,25 +71,26 @@ pub struct IndexDb {
 impl IndexDb {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
+            private_fs::ensure_private_dir(parent)
                 .with_context(|| format!("Failed to create DB directory {}", parent.display()))?;
         }
+        private_fs::prepare_db_files(path)?;
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to open SQLite DB at {}", path.display()))?;
-        let db = Self {
+        let mut db = Self {
             conn,
             path: path.to_path_buf(),
         };
         db.configure_pragmas()?;
         db.init_schema()?;
+        db.purge_sensitive_rows()?;
         Ok(db)
     }
 
     pub fn open_readonly(path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(
             path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .with_context(|| format!("Failed to open SQLite DB read-only at {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
@@ -187,10 +191,61 @@ impl IndexDb {
         Ok(())
     }
 
-    fn ensure_column(&self, table: &str, column: &str, definition: &str) -> Result<()> {
-        let mut stmt = self
+    /// Remove rows written before the current sensitive-path rules existed. Runs once per rule version
+    /// and reads paths only; files on disk are never touched.
+    fn purge_sensitive_rows(&mut self) -> Result<()> {
+        const KEY: &str = "sensitive_rules_version";
+        let is_current = |conn: &Connection| -> Result<bool> {
+            let version: Option<String> = conn
+                .query_row("SELECT value FROM meta WHERE key = ?1", [KEY], |r| r.get(0))
+                .optional()?;
+            Ok(version
+                .and_then(|v| v.parse::<i64>().ok())
+                .is_some_and(|v| v >= SENSITIVE_RULES_VERSION))
+        };
+        if is_current(&self.conn)? {
+            return Ok(());
+        }
+
+        let tx = self
             .conn
-            .prepare(&format!("PRAGMA table_info({table})"))?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if is_current(&tx)? {
+            return Ok(()); // another writer got here first
+        }
+        let sensitive_ids = |sql: &str| -> Result<Vec<i64>> {
+            let mut stmt = tx.prepare(sql)?;
+            let mut rows = stmt.query([])?;
+            let mut ids = Vec::new();
+            while let Some(row) = rows.next()? {
+                let path: String = row.get(1)?;
+                let old_path: Option<String> = row.get(2)?;
+                if is_sensitive_event(&path, old_path.as_deref()) {
+                    ids.push(row.get(0)?);
+                }
+            }
+            Ok(ids)
+        };
+        let file_ids = sensitive_ids("SELECT id, path, NULL FROM files")?;
+        delete_ids_in_tx(&tx, &file_ids)?;
+        let event_ids = sensitive_ids("SELECT id, path, old_path FROM change_events")?;
+        {
+            let mut del_event = tx.prepare("DELETE FROM change_events WHERE id = ?1")?;
+            for id in event_ids {
+                del_event.execute([id])?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![KEY, SENSITIVE_RULES_VERSION.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn ensure_column(&self, table: &str, column: &str, definition: &str) -> Result<()> {
+        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
         let exists = stmt
             .query_map([], |row| row.get::<_, String>(1))?
             .filter_map(|r| r.ok())
@@ -204,14 +259,19 @@ impl IndexDb {
         Ok(())
     }
 
-    pub fn next_scan_gen(&self) -> Result<i64> {
-        let current: i64 = self
-            .get_meta("scan_gen")?
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-        let next = current + 1;
-        self.set_meta("scan_gen", &next.to_string())?;
-        Ok(next)
+    /// Allocate a new global generation and record it as the latest scan started for `tier`.
+    pub fn begin_tier_scan(&mut self, tier: IndexTier) -> Result<i64> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let scan_gen = allocate_scan_gen(&tx)?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![tier_scan_gen_key(tier), scan_gen.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(scan_gen)
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
@@ -251,22 +311,22 @@ impl IndexDb {
         Ok(self.get_meta(&key)?.and_then(|s| s.parse::<i64>().ok()))
     }
 
-    pub fn load_existing_map_for_prefix(&self, root: &Path) -> Result<HashMap<String, ExistingFileMeta>> {
-        let root_str = root.to_string_lossy().to_string();
-        let prefix = if root_str.ends_with('/') {
-            format!("{root_str}%")
-        } else {
-            format!("{root_str}/%")
-        };
-
-        let mut stmt = self.conn.prepare(
-            "SELECT id, path, mtime, size, tier, content_indexed, content_mtime
+    pub fn load_existing_map_for_prefix(
+        &self,
+        root: &Path,
+    ) -> Result<HashMap<String, ExistingFileMeta>> {
+        if root.as_os_str().is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (exact, lower, upper) = subtree_bounds(root);
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, path, mtime, size, tier, content_indexed, content_mtime, scan_gen
              FROM files
-             WHERE path = ?1 OR path LIKE ?2",
-        )?;
+             WHERE {SUBTREE_WHERE}"
+        ))?;
 
         let mut map = HashMap::new();
-        let rows = stmt.query_map(params![root_str, prefix], |row| {
+        let rows = stmt.query_map(params![exact, lower, upper], |row| {
             let tier_str: String = row.get(4)?;
             Ok((
                 row.get::<_, String>(1)?,
@@ -277,6 +337,7 @@ impl IndexDb {
                     tier: IndexTier::from_str(&tier_str).unwrap_or(IndexTier::Warm),
                     content_indexed: row.get::<_, i64>(5)? != 0,
                     content_mtime: row.get(6)?,
+                    scan_gen: row.get(7)?,
                 },
             ))
         })?;
@@ -288,30 +349,34 @@ impl IndexDb {
         Ok(map)
     }
 
-    /// Touch scan_gen for unchanged files in a single transaction so stale pruning preserves them.
-    pub fn mark_scan_gen_batch(&mut self, ids: &[i64], scan_gen: i64) -> Result<()> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let tx = self.conn.transaction()?;
-        {
-            let mut stmt = tx.prepare_cached("UPDATE files SET scan_gen = ?1 WHERE id = ?2")?;
-            for &id in ids {
-                stmt.execute(params![scan_gen, id])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
+    /// Upsert a batch of file metadata + tier + optional content inside a single SQLite transaction.
+    ///
+    /// `None` (real-time watcher) stamps the batch with a fresh global generation. Rows already
+    /// written by a newer generation are left untouched, so a slow scan cannot overwrite them.
+    pub fn upsert_batch(&mut self, records: &[UpsertRecord], scan_gen: Option<i64>) -> Result<()> {
+        self.upsert_batch_counted(records, scan_gen).map(|_| ())
     }
 
-    /// Upsert a batch of file metadata + tier + optional content inside a single SQLite transaction.
-    pub fn upsert_batch(&mut self, records: &[UpsertRecord], scan_gen: Option<i64>) -> Result<()> {
+    /// `upsert_batch` returning how many records were written, i.e. not skipped as outdated or sensitive.
+    pub(crate) fn upsert_batch_counted(
+        &mut self,
+        records: &[UpsertRecord],
+        scan_gen: Option<i64>,
+    ) -> Result<usize> {
         if records.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        let tx = self.conn.transaction()?;
+        let mut written = 0;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let write_gen = match scan_gen {
+            Some(g) => g,
+            None => allocate_scan_gen(&tx)?,
+        };
         {
-            let mut select_id = tx.prepare_cached("SELECT id FROM files WHERE path = ?1")?;
+            let mut select_existing =
+                tx.prepare_cached("SELECT id, scan_gen FROM files WHERE path = ?1")?;
             let mut insert_file = tx.prepare_cached(
                 "INSERT INTO files (
                     path, path_nfc_lower, name, name_nfc_lower, name_chosung,
@@ -334,7 +399,7 @@ impl IndexDb {
                     tier = ?12,
                     content_indexed = CASE WHEN ?13 = 1 THEN ?14 ELSE content_indexed END,
                     content_mtime = CASE WHEN ?13 = 1 THEN ?15 ELSE content_mtime END,
-                    scan_gen = COALESCE(?16, scan_gen)
+                    scan_gen = ?16
                  WHERE id = ?1",
             )?;
             let mut del_files_fts = tx.prepare_cached("DELETE FROM files_fts WHERE rowid = ?1")?;
@@ -343,11 +408,20 @@ impl IndexDb {
             )?;
             let mut del_contents_fts =
                 tx.prepare_cached("DELETE FROM contents_fts WHERE rowid = ?1")?;
-            let mut ins_contents_fts = tx.prepare_cached(
-                "INSERT INTO contents_fts (rowid, content) VALUES (?1, ?2)",
-            )?;
+            let mut ins_contents_fts =
+                tx.prepare_cached("INSERT INTO contents_fts (rowid, content) VALUES (?1, ?2)")?;
 
             for rec in records {
+                if is_sensitive_path(Path::new(&rec.path)) {
+                    continue;
+                }
+                let existing: Option<(i64, i64)> = select_existing
+                    .query_row(params![&rec.path], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?;
+                if existing.is_some_and(|(_, row_gen)| row_gen > write_gen) {
+                    continue;
+                }
+
                 let path_nfc = normalize_nfc(&rec.path);
                 let path_nfc_lower = path_nfc.to_lowercase();
                 let name_nfc = normalize_nfc(&rec.name);
@@ -361,11 +435,7 @@ impl IndexDb {
                 let content_mtime = if rec.content_attempted { rec.mtime } else { 0 };
                 let tier_str = rec.tier.as_str();
 
-                let existing_id: Option<i64> = select_id
-                    .query_row(params![&rec.path], |r| r.get(0))
-                    .optional()?;
-
-                let file_id = if let Some(id) = existing_id {
+                let file_id = if let Some((id, _)) = existing {
                     update_file.execute(params![
                         id,
                         &path_nfc_lower,
@@ -382,7 +452,7 @@ impl IndexDb {
                         if rec.content_attempted { 1i64 } else { 0i64 },
                         has_content_int,
                         content_mtime,
-                        scan_gen,
+                        write_gen,
                     ])?;
                     del_files_fts.execute(params![id])?;
                     ins_files_fts.execute(params![id, &name_nfc, &parent_tail_nfc])?;
@@ -403,7 +473,7 @@ impl IndexDb {
                         tier_str,
                         has_content_int,
                         content_mtime,
-                        scan_gen.unwrap_or(0),
+                        write_gen,
                     ])?;
                     let id = tx.last_insert_rowid();
                     ins_files_fts.execute(params![id, &name_nfc, &parent_tail_nfc])?;
@@ -418,26 +488,25 @@ impl IndexDb {
                         }
                     }
                 }
+                written += 1;
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(written)
     }
 
-    /// Delete a file or entire directory subtree from the index.
+    /// Delete a file or entire directory subtree from the index. An empty path matches nothing.
     pub fn delete_path_tree(&mut self, path: &Path) -> Result<usize> {
-        let path_str = path.to_string_lossy().to_string();
-        let prefix = if path_str.ends_with('/') {
-            format!("{path_str}%")
-        } else {
-            format!("{path_str}/%")
-        };
-
-        let tx = self.conn.transaction()?;
+        if path.as_os_str().is_empty() {
+            return Ok(0);
+        }
+        let (exact, lower, upper) = subtree_bounds(path);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ids: Vec<i64> = {
-            let mut stmt =
-                tx.prepare("SELECT id FROM files WHERE path = ?1 OR path LIKE ?2")?;
-            let rows = stmt.query_map(params![&path_str, &prefix], |r| r.get(0))?;
+            let mut stmt = tx.prepare(&format!("SELECT id FROM files WHERE {SUBTREE_WHERE}"))?;
+            let rows = stmt.query_map(params![exact, lower, upper], |r| r.get(0))?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
 
@@ -446,33 +515,41 @@ impl IndexDb {
         Ok(ids.len())
     }
 
-    /// Remove stale entries belonging to `tier` under `root` whose `scan_gen` is older than `current_gen`.
-    /// Scoped by `tier` so nested Hot/Cold roots inside a Warm parent root are never pruned by Warm!
-    pub fn prune_stale_under_root(
+    /// Remove snapshot entries (`(id, snapshot scan_gen)`) that a completed `tier` scan did not see.
+    ///
+    /// Each candidate is re-validated inside the transaction: rows re-tiered, rewritten or recreated
+    /// since the snapshot are kept. Nothing is pruned once a newer scan of the same tier has started,
+    /// because that scan does not write to the unchanged rows it has seen.
+    ///
+    /// Candidate IDs must be unique, as they are when taken from one snapshot; a repeated ID would be
+    /// counted twice.
+    pub(crate) fn prune_unseen(
         &mut self,
-        root: &Path,
-        current_gen: i64,
+        candidates: &[(i64, i64)],
         tier: IndexTier,
+        scan_gen: i64,
     ) -> Result<usize> {
-        let root_str = root.to_string_lossy().to_string();
-        let prefix = if root_str.ends_with('/') {
-            format!("{root_str}%")
-        } else {
-            format!("{root_str}/%")
-        };
-
-        let tx = self.conn.transaction()?;
-        let ids: Vec<i64> = {
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if newer_tier_scan_started(&tx, tier, scan_gen)? {
+            return Ok(0);
+        }
+        let mut ids = Vec::with_capacity(candidates.len());
+        {
             let mut stmt = tx.prepare(
-                "SELECT id FROM files
-                 WHERE (path = ?1 OR path LIKE ?2) AND tier = ?3 AND scan_gen < ?4",
+                "SELECT 1 FROM files
+                 WHERE id = ?1 AND tier = ?2 AND scan_gen = ?3 AND scan_gen < ?4",
             )?;
-            let rows = stmt.query_map(
-                params![&root_str, &prefix, tier.as_str(), current_gen],
-                |r| r.get(0),
-            )?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
-        };
+            for &(id, snapshot_gen) in candidates {
+                if stmt.exists(params![id, tier.as_str(), snapshot_gen, scan_gen])? {
+                    ids.push(id);
+                }
+            }
+        }
 
         delete_ids_in_tx(&tx, &ids)?;
         tx.commit()?;
@@ -480,15 +557,23 @@ impl IndexDb {
     }
 
     /// Remove entries tagged with `tier` whose path is no longer under any active root of that tier.
+    /// Like `prune_unseen`, this never removes rows newer than `scan_gen`.
     pub fn prune_orphaned_tier_entries(
         &mut self,
         tier: IndexTier,
         active_roots: &[PathBuf],
+        scan_gen: i64,
     ) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if newer_tier_scan_started(&tx, tier, scan_gen)? {
+            return Ok(0);
+        }
         let ids: Vec<i64> = {
-            let mut stmt = tx.prepare("SELECT id, path FROM files WHERE tier = ?1")?;
-            let rows = stmt.query_map(params![tier.as_str()], |r| {
+            let mut stmt =
+                tx.prepare("SELECT id, path FROM files WHERE tier = ?1 AND scan_gen < ?2")?;
+            let rows = stmt.query_map(params![tier.as_str(), scan_gen], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })?;
             let mut stale = Vec::new();
@@ -518,6 +603,10 @@ impl IndexDb {
         is_dir: bool,
         max_keep: usize,
     ) -> Result<()> {
+        if is_sensitive_path(Path::new(path)) {
+            return Ok(());
+        }
+        let old_path = old_path.filter(|p| !is_sensitive_path(Path::new(p)));
         let name = Path::new(path)
             .file_name()
             .and_then(|n| n.to_str())
@@ -561,6 +650,15 @@ impl IndexDb {
     }
 
     pub fn recent_changes(&self, query: &RecentChangesQuery) -> Result<Vec<ChangeEvent>> {
+        self.recent_changes_filtered(query, &|_| true)
+    }
+
+    /// `recent_changes` limited to paths accepted by `allow`; a rejected rename source is left out.
+    pub fn recent_changes_filtered(
+        &self,
+        query: &RecentChangesQuery,
+        allow: &dyn Fn(&Path) -> bool,
+    ) -> Result<Vec<ChangeEvent>> {
         let limit = query.limit.clamp(1, 500) as i64;
         let since_ts = query.since_ts.unwrap_or(0);
         let prefix_norm = query
@@ -576,12 +674,8 @@ impl IndexDb {
              LIMIT ?2",
         )?;
 
-        let fetch_limit =
-            if prefix_norm.is_some() || !query.event_types.is_empty() || !query.tiers.is_empty() {
-                (limit * 6).min(3000)
-            } else {
-                limit
-            };
+        // Rows are read lazily and only until `limit` events pass, so hidden ones cannot use it up.
+        let fetch_limit = 3000i64;
 
         let rows = stmt.query_map(params![since_ts, fetch_limit], |row| {
             let tier_str: String = row.get(4)?;
@@ -615,6 +709,9 @@ impl IndexDb {
             if !query.event_types.is_empty() && !query.event_types.contains(&ev.event_type) {
                 continue;
             }
+            let Some(ev) = visible_event(ev, allow) else {
+                continue;
+            };
             events.push(ev);
             if events.len() >= limit as usize {
                 break;
@@ -625,6 +722,15 @@ impl IndexDb {
     }
 
     pub fn get_file_info(&self, path: &str) -> Result<Option<FileInfo>> {
+        self.get_file_info_filtered(path, &|_| true)
+    }
+
+    /// `get_file_info` limited to paths accepted by `allow`, including those in the event history.
+    pub fn get_file_info_filtered(
+        &self,
+        path: &str,
+        allow: &dyn Fn(&Path) -> bool,
+    ) -> Result<Option<FileInfo>> {
         let expanded = expand_tilde(Path::new(path));
         let path_str = expanded.to_string_lossy().to_string();
         let path_nfc_lower = normalize_search(&path_str);
@@ -635,6 +741,7 @@ impl IndexDb {
                 "SELECT path, name, parent_path, ext, size, mtime, ctime, is_dir, tier, content_indexed
                  FROM files
                  WHERE path = ?1 OR path_nfc_lower = ?2
+                 ORDER BY path = ?1 DESC
                  LIMIT 1",
                 params![&path_str, &path_nfc_lower],
                 |r| {
@@ -660,15 +767,19 @@ impl IndexDb {
         else {
             return Ok(None);
         };
+        // The case-insensitive lookup may have found a different path than the requested one.
+        if !is_visible(&p, allow) {
+            return Ok(None);
+        }
 
         let mut stmt = self.conn.prepare(
             "SELECT id, path, name, event_type, tier, timestamp, old_path, size, is_dir
              FROM change_events
              WHERE path = ?1 OR path_nfc_lower = ?2
              ORDER BY timestamp DESC, id DESC
-             LIMIT 10",
+             LIMIT 100",
         )?;
-        let recent_changes = stmt
+        let recent_changes: Vec<ChangeEvent> = stmt
             .query_map(params![&p, &path_nfc_lower], |r| {
                 let tier_str: String = r.get(4)?;
                 Ok(ChangeEvent {
@@ -683,7 +794,11 @@ impl IndexDb {
                     is_dir: r.get::<_, i64>(8)? != 0,
                 })
             })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter_map(|ev| visible_event(ev, allow))
+            .take(10)
+            .collect();
 
         Ok(Some(FileInfo {
             exists_on_disk: Path::new(&p).exists(),
@@ -703,22 +818,36 @@ impl IndexDb {
 
     /// Return a fast preview excerpt from the indexed FTS5 content (works for PDF/DOCX/XLSX/PPTX/HWPX/text).
     pub fn get_text_preview(&self, path: &str, max_chars: usize) -> Result<Option<String>> {
+        self.get_text_preview_filtered(path, max_chars, &|_| true)
+    }
+
+    /// `get_text_preview` limited to paths accepted by `allow`.
+    pub fn get_text_preview_filtered(
+        &self,
+        path: &str,
+        max_chars: usize,
+        allow: &dyn Fn(&Path) -> bool,
+    ) -> Result<Option<String>> {
         let expanded = expand_tilde(Path::new(path));
         let path_str = expanded.to_string_lossy().to_string();
         let path_nfc_lower = normalize_search(&path_str);
 
-        let content: Option<String> = self
+        let row: Option<(String, String)> = self
             .conn
             .query_row(
-                "SELECT c.content
+                "SELECT f.path, c.content
                  FROM files f
                  JOIN contents_fts c ON c.rowid = f.id
                  WHERE f.path = ?1 OR f.path_nfc_lower = ?2
+                 ORDER BY f.path = ?1 DESC
                  LIMIT 1",
                 params![&path_str, &path_nfc_lower],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        let content = row
+            .filter(|(found, _)| is_visible(found, allow))
+            .map(|(_, content)| content);
 
         Ok(content.map(|s| {
             let cap = max_chars.clamp(256, 32_000);
@@ -734,9 +863,8 @@ impl IndexDb {
 
     pub fn tier_stats(&self, tier: IndexTier) -> Result<TierDbStats> {
         let t = tier.as_str();
-        let (entries_count, files_count, content_indexed_count): (u64, u64, u64) = self
-            .conn
-            .query_row(
+        let (entries_count, files_count, content_indexed_count): (u64, u64, u64) =
+            self.conn.query_row(
                 "SELECT COUNT(*),
                         COALESCE(SUM(CASE WHEN is_dir = 0 THEN 1 ELSE 0 END), 0),
                         COALESCE(SUM(content_indexed), 0)
@@ -768,9 +896,8 @@ impl IndexDb {
     }
 
     pub fn stats(&self) -> Result<DbStats> {
-        let (total_entries, total_dirs, content_indexed_files): (u64, u64, u64) = self
-            .conn
-            .query_row(
+        let (total_entries, total_dirs, content_indexed_files): (u64, u64, u64) =
+            self.conn.query_row(
                 "SELECT COUNT(*),
                         COALESCE(SUM(is_dir), 0),
                         COALESCE(SUM(content_indexed), 0)
@@ -785,11 +912,11 @@ impl IndexDb {
                 },
             )?;
         let total_files = total_entries.saturating_sub(total_dirs);
-        let recent_changes_count: u64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM change_events", [], |r| {
-                r.get::<_, i64>(0)
-            })? as u64;
+        let recent_changes_count: u64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM change_events", [], |r| {
+                    r.get::<_, i64>(0)
+                })? as u64;
 
         let db_size_bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
         let last_scan_completed_at = self
@@ -812,6 +939,15 @@ impl IndexDb {
     }
 
     pub fn search(&self, req: &SearchQuery) -> Result<SearchResponse> {
+        self.search_filtered(req, &|_| true)
+    }
+
+    /// `search` limited to paths accepted by `allow`.
+    pub fn search_filtered(
+        &self,
+        req: &SearchQuery,
+        allow: &dyn Fn(&Path) -> bool,
+    ) -> Result<SearchResponse> {
         let started = Instant::now();
         let now = Utc::now().timestamp();
         let limit = req.limit.clamp(1, 200);
@@ -820,7 +956,7 @@ impl IndexDb {
             .query_row("SELECT COUNT(*) FROM files", [], |r| r.get::<_, i64>(0))?
             as u64;
 
-        let filter = CompiledFilter::from_query(req);
+        let filter = CompiledFilter::from_query(req, allow);
         let trimmed = req.query.trim();
 
         // Empty query returns recently modified entries matching filters
@@ -871,7 +1007,8 @@ impl IndexDb {
 
         // 1) Name / Path / Chosung search
         if matches!(req.mode, SearchMode::All | SearchMode::Name) {
-            let candidates = self.fetch_name_candidates(trimmed, &norm_full, &tokens, chosung_only)?;
+            let candidates =
+                self.fetch_name_candidates(trimmed, &norm_full, &tokens, chosung_only)?;
             for f in candidates {
                 if !filter.matches(&f) {
                     continue;
@@ -1077,6 +1214,52 @@ impl IndexDb {
     }
 }
 
+/// Literal subtree match on the unique `path` index; parameters come from `subtree_bounds`.
+const SUBTREE_WHERE: &str = "path = ?1 OR (path >= ?2 AND path < ?3)";
+
+/// `(exact root, inclusive lower, exclusive upper)` for `SUBTREE_WHERE`, ignoring trailing slashes.
+/// Callers must reject an empty path first, since it would be treated like "/".
+fn subtree_bounds(root: &Path) -> (String, String, String) {
+    let raw = root.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    let exact = if trimmed.is_empty() { "/" } else { trimmed };
+    // '0' is the code point right after '/', so this bounds every path starting with "{trimmed}/".
+    (
+        exact.to_string(),
+        format!("{trimmed}/"),
+        format!("{trimmed}0"),
+    )
+}
+
+fn tier_scan_gen_key(tier: IndexTier) -> String {
+    format!("tier_scan_gen:{}", tier.as_str())
+}
+
+/// Increment and return the global generation counter. Call inside a write transaction.
+fn allocate_scan_gen(tx: &rusqlite::Transaction<'_>) -> Result<i64> {
+    tx.query_row(
+        "INSERT INTO meta (key, value) VALUES ('scan_gen', '1')
+         ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+         RETURNING CAST(value AS INTEGER)",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(Into::into)
+}
+
+fn newer_tier_scan_started(
+    tx: &rusqlite::Transaction<'_>,
+    tier: IndexTier,
+    scan_gen: i64,
+) -> Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1 AND CAST(value AS INTEGER) > ?2)",
+        params![tier_scan_gen_key(tier), scan_gen],
+        |r| r.get(0),
+    )
+    .map_err(Into::into)
+}
+
 fn delete_ids_in_tx(tx: &rusqlite::Transaction<'_>, ids: &[i64]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
@@ -1090,6 +1273,24 @@ fn delete_ids_in_tx(tx: &rusqlite::Transaction<'_>, ids: &[i64]) -> Result<()> {
         del_file.execute(params![id])?;
     }
     Ok(())
+}
+
+/// Sensitive rows stay hidden even in a database that no writer has cleaned up yet.
+fn is_visible(path: &str, allow: &dyn Fn(&Path) -> bool) -> bool {
+    let path = Path::new(path);
+    !is_sensitive_path(path) && allow(path)
+}
+
+fn is_sensitive_event(path: &str, old_path: Option<&str>) -> bool {
+    is_sensitive_path(Path::new(path)) || old_path.is_some_and(|p| is_sensitive_path(Path::new(p)))
+}
+
+fn visible_event(mut ev: ChangeEvent, allow: &dyn Fn(&Path) -> bool) -> Option<ChangeEvent> {
+    if is_sensitive_event(&ev.path, ev.old_path.as_deref()) || !allow(Path::new(&ev.path)) {
+        return None;
+    }
+    ev.old_path.take_if(|old| !allow(Path::new(old)));
+    Some(ev)
 }
 
 struct FileRow {
@@ -1125,7 +1326,8 @@ fn map_file_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FileRow> {
     })
 }
 
-struct CompiledFilter {
+struct CompiledFilter<'a> {
+    allow: &'a dyn Fn(&Path) -> bool,
     tiers: Vec<IndexTier>,
     path_prefix_lower: Option<String>,
     extensions: Vec<String>,
@@ -1135,8 +1337,8 @@ struct CompiledFilter {
     files_only: bool,
 }
 
-impl CompiledFilter {
-    fn from_query(q: &SearchQuery) -> Self {
+impl<'a> CompiledFilter<'a> {
+    fn from_query(q: &SearchQuery, allow: &'a dyn Fn(&Path) -> bool) -> Self {
         let path_prefix_lower = q.path_prefix.as_deref().and_then(|raw| {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -1154,6 +1356,7 @@ impl CompiledFilter {
             .filter(|e| !e.is_empty())
             .collect();
         Self {
+            allow,
             tiers: q.tiers.clone(),
             path_prefix_lower,
             extensions,
@@ -1192,7 +1395,7 @@ impl CompiledFilter {
                 return false;
             }
         }
-        true
+        is_visible(&f.path, self.allow)
     }
 }
 
@@ -1257,7 +1460,10 @@ fn score_name_match(
     }
 
     let len_penalty = (f.name_nfc_lower.chars().count() as f64 * 0.6).min(40.0);
-    Some((score + recency + depth_bonus + tier_boost - len_penalty, source))
+    Some((
+        score + recency + depth_bonus + tier_boost - len_penalty,
+        source,
+    ))
 }
 
 fn recency_boost(now: i64, mtime: i64) -> f64 {
@@ -1364,7 +1570,9 @@ mod tests {
                     ctime: now - 100,
                     is_dir: false,
                     tier: IndexTier::Warm,
-                    content: Some("pub fn handle_mcp_request() { /* spotlight indexer */ }".to_string()),
+                    content: Some(
+                        "pub fn handle_mcp_request() { /* spotlight indexer */ }".to_string(),
+                    ),
                     content_attempted: true,
                 },
             ],
@@ -1394,11 +1602,215 @@ mod tests {
         let res_content = db.search(&SearchQuery::simple("매출")).unwrap();
         assert_eq!(res_content.hits.len(), 1);
         assert_eq!(res_content.hits[0].match_source, "content");
-        assert!(res_content.hits[0].snippet.as_deref().unwrap().contains("매출"));
+        assert!(
+            res_content.hits[0]
+                .snippet
+                .as_deref()
+                .unwrap()
+                .contains("매출")
+        );
 
         // English content search
         let res_eng = db.search(&SearchQuery::simple("spotlight")).unwrap();
         assert_eq!(res_eng.hits.len(), 1);
         assert_eq!(res_eng.hits[0].name, "mcp.rs");
+    }
+
+    fn record(path: &str, tier: IndexTier, content: &str) -> UpsertRecord {
+        let p = Path::new(path);
+        UpsertRecord {
+            path: path.to_string(),
+            name: p
+                .file_name()
+                .unwrap_or(p.as_os_str())
+                .to_string_lossy()
+                .to_string(),
+            parent_path: String::new(),
+            ext: "txt".to_string(),
+            size: content.len() as i64,
+            mtime: 1,
+            ctime: 1,
+            is_dir: false,
+            tier,
+            content: Some(content.to_string()),
+            content_attempted: true,
+        }
+    }
+
+    fn subtree_paths(db: &IndexDb, root: &str) -> Vec<String> {
+        let map = db.load_existing_map_for_prefix(Path::new(root)).unwrap();
+        let mut paths: Vec<String> = map.into_keys().collect();
+        paths.sort();
+        paths
+    }
+
+    fn snapshot(db: &IndexDb, path: &str) -> (i64, i64) {
+        let meta = db.load_existing_map_for_prefix(Path::new(path)).unwrap()[path];
+        (meta.id, meta.scan_gen)
+    }
+
+    /// (files, files_fts, contents_fts) row counts.
+    fn row_counts(db: &IndexDb) -> (i64, i64, i64) {
+        db.conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM files), (SELECT COUNT(*) FROM files_fts),
+                        (SELECT COUNT(*) FROM contents_fts)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    fn content_hits(db: &IndexDb, token: &str) -> usize {
+        db.search(&SearchQuery::simple(token)).unwrap().hits.len()
+    }
+
+    #[test]
+    fn subtree_lookup_and_delete_are_literal_and_indexed() {
+        let dir = tempdir().unwrap();
+        let mut db = IndexDb::open(&dir.path().join("test.db")).unwrap();
+        let nfd: String = "/한글".nfd().collect();
+        let paths = [
+            "/",
+            "/a_b",
+            "/a_b/x",
+            "/a_b/\u{10FFFF}",
+            "/a_b-2/x",
+            "/a_b.txt",
+            "/a_b0",
+            "/aXb/x",
+            "/A_B/x",
+            "/p%q/x",
+            "/pZZq/x",
+            "/한글/x",
+            "/한글2/x",
+        ];
+        let mut records: Vec<_> = paths
+            .iter()
+            .map(|p| record(p, IndexTier::Warm, "body"))
+            .collect();
+        records.push(record(&format!("{nfd}/x"), IndexTier::Warm, "body"));
+        db.upsert_batch(&records, None).unwrap();
+
+        let expected = ["/a_b", "/a_b/x", "/a_b/\u{10FFFF}"];
+        assert_eq!(subtree_paths(&db, "/a_b"), expected);
+        assert_eq!(subtree_paths(&db, "/a_b/"), expected);
+        assert_eq!(subtree_paths(&db, "/p%q"), ["/p%q/x"]);
+        assert_eq!(subtree_paths(&db, "/한글"), ["/한글/x"]);
+        assert_eq!(subtree_paths(&db, "/").len(), records.len());
+
+        let plan: Vec<String> = db
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT id FROM files WHERE {SUBTREE_WHERE}"
+            ))
+            .unwrap()
+            .query_map(params!["/a", "/a/", "/a0"], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            !plan.iter().any(|step| step.starts_with("SCAN")),
+            "{plan:?}"
+        );
+
+        assert_eq!(db.delete_path_tree(Path::new("/a_b/")).unwrap(), 3);
+        assert_eq!(db.delete_path_tree(Path::new("/p%q")).unwrap(), 1);
+        assert_eq!(db.delete_path_tree(Path::new("/한글")).unwrap(), 1);
+        assert_eq!(row_counts(&db), (9, 9, 9));
+        assert_eq!(subtree_paths(&db, "/aXb"), ["/aXb/x"]);
+        assert_eq!(subtree_paths(&db, "/A_B"), ["/A_B/x"]);
+        assert_eq!(subtree_paths(&db, &nfd).len(), 1);
+
+        // An empty path is not the root directory.
+        assert!(subtree_paths(&db, "").is_empty());
+        assert_eq!(db.delete_path_tree(Path::new("")).unwrap(), 0);
+        assert_eq!(row_counts(&db), (9, 9, 9));
+
+        assert_eq!(db.delete_path_tree(Path::new("/")).unwrap(), 9);
+        assert_eq!(row_counts(&db), (0, 0, 0));
+    }
+
+    #[test]
+    fn older_scan_cannot_overwrite_or_prune_watcher_rows() {
+        let dir = tempdir().unwrap();
+        let mut db = IndexDb::open(&dir.path().join("test.db")).unwrap();
+        let tier = IndexTier::Warm;
+        db.upsert_batch(
+            &[
+                record("/r/edited", tier, "original"),
+                record("/r/recreated", tier, "original"),
+                record("/r/gone", tier, "original"),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let scan = db.begin_tier_scan(tier).unwrap();
+        let candidates = ["/r/edited", "/r/recreated", "/r/gone"].map(|p| snapshot(&db, p));
+
+        db.delete_path_tree(Path::new("/r/recreated")).unwrap();
+        db.upsert_batch(
+            &[
+                record("/r/edited", tier, "watchertoken"),
+                record("/r/recreated", tier, "watchertoken"),
+            ],
+            None,
+        )
+        .unwrap();
+        let edited = snapshot(&db, "/r/edited");
+        assert!(edited.1 > scan);
+        assert_eq!(
+            edited.1,
+            snapshot(&db, "/r/recreated").1,
+            "one generation per batch"
+        );
+
+        // The slow scan flushes what it read before the watcher event, then prunes.
+        let slow_flush = [
+            record("/r/edited", IndexTier::Hot, "staletoken"),
+            record("/r/new", tier, "newtoken"),
+        ];
+        let written = db.upsert_batch_counted(&slow_flush, Some(scan)).unwrap();
+        assert_eq!(written, 1, "only the row without a newer generation");
+        assert_eq!(content_hits(&db, "staletoken"), 0);
+        assert_eq!(content_hits(&db, "watchertoken"), 2);
+        assert_eq!(db.get_file_info("/r/edited").unwrap().unwrap().tier, tier);
+
+        assert_eq!(db.prune_unseen(&candidates, tier, scan).unwrap(), 1);
+        let kept = ["/r/edited", "/r/new", "/r/recreated"];
+        assert_eq!(subtree_paths(&db, "/r"), kept);
+        assert_eq!(db.prune_orphaned_tier_entries(tier, &[], scan).unwrap(), 0);
+        assert_eq!(row_counts(&db), (3, 3, 3));
+    }
+
+    #[test]
+    fn overlapping_scans_block_prune_only_within_the_same_tier() {
+        let dir = tempdir().unwrap();
+        let mut db = IndexDb::open(&dir.path().join("test.db")).unwrap();
+        let tier = IndexTier::Warm;
+        db.upsert_batch(
+            &[
+                record("/r/a", tier, "body"),
+                record("/r/moved", tier, "body"),
+            ],
+            None,
+        )
+        .unwrap();
+        let candidates = ["/r/a", "/r/moved"].map(|p| snapshot(&db, p));
+
+        let older = db.begin_tier_scan(tier).unwrap();
+        let newer = db.begin_tier_scan(tier).unwrap();
+        // The newer scan sees both rows unchanged and therefore writes nothing.
+        assert_eq!(db.prune_unseen(&candidates, tier, older).unwrap(), 0);
+        assert_eq!(db.prune_orphaned_tier_entries(tier, &[], older).unwrap(), 0);
+
+        // A later Hot scan takes over one row but must not block the Warm prune of the other.
+        let hot = db.begin_tier_scan(IndexTier::Hot).unwrap();
+        db.upsert_batch(&[record("/r/moved", IndexTier::Hot, "body")], Some(hot))
+            .unwrap();
+        assert_eq!(db.prune_unseen(&candidates, tier, newer).unwrap(), 1);
+        assert_eq!(subtree_paths(&db, "/r"), ["/r/moved"]);
+        assert_eq!(row_counts(&db), (1, 1, 1));
     }
 }

@@ -46,7 +46,10 @@ fn write_minimal_pdf(path: &Path, text: &str) {
         pdf.push_str(obj);
     }
     let xref_pos = pdf.len();
-    pdf.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1));
+    pdf.push_str(&format!(
+        "xref\n0 {}\n0000000000 65535 f \n",
+        objs.len() + 1
+    ));
     for off in offsets {
         pdf.push_str(&format!("{off:010} 00000 n \n"));
     }
@@ -250,7 +253,13 @@ async fn indexer_and_mcp_search_and_read_rich_documents_end_to_end() {
         let hwpx_hits = guard.search(&SearchQuery::simple("손해배상")).unwrap();
         assert_eq!(hwpx_hits.hits.len(), 1);
         assert_eq!(hwpx_hits.hits[0].name, "기밀계약서.hwpx");
-        assert!(hwpx_hits.hits[0].snippet.as_deref().unwrap().contains("손해배상"));
+        assert!(
+            hwpx_hits.hits[0]
+                .snippet
+                .as_deref()
+                .unwrap()
+                .contains("손해배상")
+        );
 
         let pdf_hits = guard.search(&SearchQuery::simple("PDFKit")).unwrap();
         assert_eq!(pdf_hits.hits.len(), 1);
@@ -279,7 +288,12 @@ async fn indexer_and_mcp_search_and_read_rich_documents_end_to_end() {
     assert_eq!(hwpx_resp["result"]["isError"], false);
     let parsed_hwpx: Value =
         serde_json::from_str(hwpx_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert!(parsed_hwpx["text"].as_str().unwrap().contains("비밀유지 의무"));
+    assert!(
+        parsed_hwpx["text"]
+            .as_str()
+            .unwrap()
+            .contains("비밀유지 의무")
+    );
 
     let read_cold = json!({
         "jsonrpc": "2.0",
@@ -301,4 +315,127 @@ async fn indexer_and_mcp_search_and_read_rich_documents_end_to_end() {
             .unwrap()
             .contains("콜드 아카이브 온디맨드 추출")
     );
+}
+
+/// XML references must stay in place inside a sentence and be decoded exactly once.
+#[test]
+fn decodes_xml_references_once_in_every_zip_document_format() {
+    let dir = tempdir().unwrap();
+    // Predefined entities, decimal/hex character references (한 = U+D55C, 글 = U+AE00),
+    // double-escaped input that must be decoded one level only, and CDATA kept verbatim.
+    let body = "연구&amp;개발 &lt;초안&gt; &quot;인용&quot; &apos;강조&apos; &#54620;&#xAE00;문서 \
+                &amp;lt;원문&amp;gt; &amp;#44032; <![CDATA[A&B &amp; <태그>]]> 끝";
+    let expected =
+        "연구&개발 <초안> \"인용\" '강조' 한글문서 &lt;원문&gt; &#44032; A&B &amp; <태그> 끝";
+
+    let cases = [
+        (
+            "refs.docx",
+            DocumentKind::Docx,
+            "word/document.xml",
+            "w:p",
+            "w:t",
+        ),
+        (
+            "refs.pptx",
+            DocumentKind::Pptx,
+            "ppt/slides/slide1.xml",
+            "a:p",
+            "a:t",
+        ),
+        (
+            "refs.hwpx",
+            DocumentKind::Hwpx,
+            "Contents/section0.xml",
+            "hp:p",
+            "hp:t",
+        ),
+        (
+            "refs.odt",
+            DocumentKind::OpenDocument,
+            "content.xml",
+            "text:p",
+            "text:span",
+        ),
+        (
+            "shared.xlsx",
+            DocumentKind::Xlsx,
+            "xl/sharedStrings.xml",
+            "si",
+            "t",
+        ),
+        (
+            "inline.xlsx",
+            DocumentKind::Xlsx,
+            "xl/worksheets/sheet1.xml",
+            "c",
+            "t",
+        ),
+    ];
+    for (file_name, kind, entry, block, text) in cases {
+        let path = dir.path().join(file_name);
+        let xml = format!("<root><{block}><{text}>{body}</{text}></{block}></root>");
+        write_zip_entries(&path, &[(entry, &xml)]);
+        assert_eq!(
+            extract_document_text(&path, kind, 65536).as_deref(),
+            Some(expected),
+            "{file_name}"
+        );
+    }
+}
+
+#[test]
+fn decodes_xlsx_sheet_name_attribute_and_cell_value_references_once() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("시트.xlsx");
+    write_zip_entries(
+        &path,
+        &[
+            (
+                "xl/workbook.xml",
+                r#"<workbook><sheets><sheet name="연구&amp;개발 &#54620;&#xAE00; &amp;lt;" sheetId="1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet><sheetData><row><c t="str"><v>매출&amp;이익 &#44032;</v></c></row></sheetData></worksheet>"#,
+            ),
+        ],
+    );
+    assert_eq!(
+        extract_document_text(&path, DocumentKind::Xlsx, 65536).as_deref(),
+        Some("연구&개발 한글 &lt; \n매출&이익 가")
+    );
+}
+
+#[test]
+fn malformed_references_keep_surrounding_text_and_output_limit_holds() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("limits.docx");
+    write_zip_entries(
+        &path,
+        &[(
+            "word/document.xml",
+            "<w:document><w:p><w:t>앞문장 &unknown; &#0; 연구 & 개발</w:t></w:p><w:p><w:t>뒷문장</w:t></w:p></w:document>",
+        )],
+    );
+    assert_eq!(
+        extract_document_text(&path, DocumentKind::Docx, 65536).as_deref(),
+        Some("앞문장 &unknown; &#0; 연구 & 개발\n뒷문장")
+    );
+
+    // "가&" is 4 bytes; the next reference decodes to 3 bytes and must not be split at the cap.
+    write_zip_entries(
+        &path,
+        &[(
+            "word/document.xml",
+            "<w:document><w:p><w:t>가&amp;&#45208;&#45796;</w:t></w:p></w:document>",
+        )],
+    );
+    for (limit, expected) in [(3, "가"), (4, "가&"), (6, "가&"), (7, "가&나")] {
+        assert_eq!(
+            extract_document_text(&path, DocumentKind::Docx, limit).as_deref(),
+            Some(expected),
+            "limit {limit}"
+        );
+    }
 }

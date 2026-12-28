@@ -1,12 +1,13 @@
 use crate::actions;
-use crate::config::{Config, expand_tilde};
+use crate::config::Config;
 use crate::db::IndexDb;
 use crate::extract::{classify_document, extract_document_text};
-use crate::ipc::IpcClient;
+use crate::ipc::{IpcClient, is_daemon_unreachable};
 use crate::models::{
-    ChangeKind, IndexStatus, IndexTier, RecentChangesQuery, RpcRequest, SearchMode, SearchQuery,
-    TierStatus,
+    ChangeEvent, ChangeKind, FileInfo, IndexStatus, IndexTier, RecentChangesQuery, RpcRequest,
+    SearchMode, SearchQuery, SearchResponse, TierStatus,
 };
+use crate::security::{AccessPolicy, is_access_denied};
 use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -69,8 +70,14 @@ impl JsonRpcResponse {
 }
 
 pub struct McpServer {
-    cfg: Config,
     config_path: PathBuf,
+}
+
+/// Active configuration of one request. The config file is read again each time, so a scope that was
+/// narrowed while this server is running applies immediately.
+struct RequestScope {
+    cfg: Config,
+    policy: AccessPolicy,
     ipc: IpcClient,
 }
 
@@ -79,12 +86,21 @@ impl McpServer {
         let resolved_cfg_path = config_path
             .map(PathBuf::from)
             .unwrap_or_else(Config::default_config_path);
-        let cfg = Config::load_or_create(Some(&resolved_cfg_path))?;
-        let ipc = IpcClient::new(cfg.socket_path());
+        Config::load_or_create(Some(&resolved_cfg_path))?;
         Ok(Self {
-            cfg,
             config_path: resolved_cfg_path,
-            ipc,
+        })
+    }
+
+    fn scope(&self) -> Result<RequestScope> {
+        let cfg = Config::load(&self.config_path).map_err(|e| {
+            warn!("Rejecting MCP request, config is unusable: {e:#}");
+            anyhow::anyhow!("BetterIndex configuration is missing or invalid")
+        })?;
+        Ok(RequestScope {
+            policy: AccessPolicy::from_config(&cfg),
+            ipc: IpcClient::new(cfg.socket_path()),
+            cfg,
         })
     }
 
@@ -322,12 +338,17 @@ impl McpServer {
             include_snippets,
         };
 
-        if let Ok(val) = self.ipc.call_raw(&RpcRequest::Search(search_q.clone())).await {
-            return Ok(val);
+        let scope = self.scope()?;
+        if let Ok(resp) = scope
+            .ipc
+            .call::<SearchResponse>(&RpcRequest::Search(search_q.clone()))
+            .await
+        {
+            return Ok(serde_json::to_value(scope.policy.filter_search(resp))?);
         }
 
-        let db = IndexDb::open_readonly(&self.cfg.db_path())?;
-        let resp = db.search(&search_q)?;
+        let db = IndexDb::open_readonly(&scope.cfg.db_path())?;
+        let resp = db.search_filtered(&search_q, &|p| scope.policy.allows_indexed(p))?;
         Ok(serde_json::to_value(resp)?)
     }
 
@@ -364,16 +385,17 @@ impl McpServer {
             limit,
         };
 
-        if let Ok(val) = self
+        let scope = self.scope()?;
+        if let Ok(events) = scope
             .ipc
-            .call_raw(&RpcRequest::RecentChanges(q.clone()))
+            .call::<Vec<ChangeEvent>>(&RpcRequest::RecentChanges(q.clone()))
             .await
         {
-            return Ok(json!({ "events": val }));
+            return Ok(json!({ "events": scope.policy.filter_events(events) }));
         }
 
-        let db = IndexDb::open_readonly(&self.cfg.db_path())?;
-        let events = db.recent_changes(&q)?;
+        let db = IndexDb::open_readonly(&scope.cfg.db_path())?;
+        let events = db.recent_changes_filtered(&q, &|p| scope.policy.allows_indexed(p))?;
         Ok(json!({ "events": events }))
     }
 
@@ -384,16 +406,24 @@ impl McpServer {
             .ok_or_else(|| anyhow::anyhow!("Missing required parameter 'path'"))?
             .to_string();
 
-        if let Ok(val) = self
-            .ipc
-            .call_raw(&RpcRequest::GetFileInfo { path: path.clone() })
-            .await
-        {
-            return Ok(val);
-        }
-
-        let db = IndexDb::open_readonly(&self.cfg.db_path())?;
-        match db.get_file_info(&path)? {
+        let scope = self.scope()?;
+        let target = scope.policy.authorize_indexed(&path)?;
+        let request = RpcRequest::GetFileInfo {
+            path: target.to_string_lossy().to_string(),
+        };
+        let info = match scope.ipc.call::<FileInfo>(&request).await {
+            Ok(info) => scope.policy.filter_file_info(info),
+            Err(e) if is_access_denied(&e) => return Err(e),
+            Err(_) => {
+                let scope = self.scope()?;
+                let target = scope.policy.authorize_indexed(&path)?;
+                let db = IndexDb::open_readonly(&scope.cfg.db_path())?;
+                db.get_file_info_filtered(&target.to_string_lossy(), &|p| {
+                    scope.policy.allows_indexed(p)
+                })?
+            }
+        };
+        match info {
             Some(info) => Ok(serde_json::to_value(info)?),
             None => anyhow::bail!("File not found in index: {path}"),
         }
@@ -412,38 +442,47 @@ impl McpServer {
             .clamp(256, 64_000) as usize;
 
         // 1. Try fast indexed FTS preview via daemon IPC
-        if let Ok(val) = self
+        let scope = self.scope()?;
+        let target = scope.policy.authorize_indexed(&path_raw)?;
+        let preview = scope
             .ipc
             .call_raw(&RpcRequest::GetPreview {
-                path: path_raw.clone(),
+                path: target.to_string_lossy().to_string(),
                 max_chars,
             })
-            .await
-        {
-            if let Some(text) = val.get("preview").and_then(|v| v.as_str()) {
-                if !text.is_empty() {
+            .await;
+        match preview {
+            Ok(val) => {
+                if let Some(text) = val
+                    .get("preview")
+                    .and_then(|v| v.as_str())
+                    .filter(|t| !t.is_empty())
+                {
                     return Ok(json!({
-                        "path": expand_tilde(Path::new(&path_raw)).to_string_lossy(),
+                        "path": target.to_string_lossy(),
                         "source": "index",
                         "text": text
                     }));
                 }
             }
+            Err(e) if is_access_denied(&e) => return Err(e),
+            Err(_) => {}
         }
 
         // 2. Fallback: extract directly on-demand (works for Cold tier or unindexed PDF/DOCX/XLSX/PPTX/HWPX)
-        let expanded = expand_tilde(Path::new(&path_raw));
-        if !expanded.exists() {
-            anyhow::bail!("File does not exist: {}", expanded.display());
+        if !target.exists() {
+            anyhow::bail!("File does not exist: {}", target.display());
         }
+        let expanded = self.scope()?.policy.authorize(&path_raw)?;
         let kind = classify_document(&expanded).ok_or_else(|| {
             anyhow::anyhow!(
                 "Unsupported document type for text extraction: {}",
                 expanded.display()
             )
         })?;
-        let text = extract_document_text(&expanded, kind, max_chars * 4)
-            .ok_or_else(|| anyhow::anyhow!("No extractable text found in {}", expanded.display()))?;
+        let text = extract_document_text(&expanded, kind, max_chars * 4).ok_or_else(|| {
+            anyhow::anyhow!("No extractable text found in {}", expanded.display())
+        })?;
         let clipped: String = if text.chars().count() > max_chars {
             let mut s: String = text.chars().take(max_chars).collect();
             s.push_str("\n…");
@@ -467,19 +506,18 @@ impl McpServer {
             .to_string();
         let app = args.get("app").and_then(|v| v.as_str()).map(String::from);
 
-        if let Ok(val) = self
-            .ipc
-            .call_raw(&RpcRequest::OpenFile {
-                path: path.clone(),
-                app: app.clone(),
-            })
-            .await
-        {
-            return Ok(val);
-        }
-
-        let opened = actions::open_file(&path, app.as_deref())?;
-        Ok(json!({ "opened": opened }))
+        let scope = self.scope()?;
+        let target = scope.policy.authorize_action(&path)?;
+        let request = RpcRequest::OpenFile {
+            path: target,
+            app: app.clone(),
+        };
+        run_action(&scope.ipc, &request, || {
+            let target = self.scope()?.policy.authorize_action(&path)?;
+            let opened = actions::open_file(&target, app.as_deref())?;
+            Ok(json!({ "opened": opened }))
+        })
+        .await
     }
 
     async fn tool_reveal_in_finder(&self, args: &Value) -> Result<Value> {
@@ -489,16 +527,15 @@ impl McpServer {
             .ok_or_else(|| anyhow::anyhow!("Missing required parameter 'path'"))?
             .to_string();
 
-        if let Ok(val) = self
-            .ipc
-            .call_raw(&RpcRequest::RevealInFinder { path: path.clone() })
-            .await
-        {
-            return Ok(val);
-        }
-
-        let revealed = actions::reveal_in_finder(&path)?;
-        Ok(json!({ "revealed": revealed }))
+        let scope = self.scope()?;
+        let target = scope.policy.authorize_action(&path)?;
+        let request = RpcRequest::RevealInFinder { path: target };
+        run_action(&scope.ipc, &request, || {
+            let target = self.scope()?.policy.authorize_action(&path)?;
+            let revealed = actions::reveal_in_finder(&target)?;
+            Ok(json!({ "revealed": revealed }))
+        })
+        .await
     }
 
     async fn tool_open_in_terminal(&self, args: &Value) -> Result<Value> {
@@ -508,30 +545,30 @@ impl McpServer {
             .ok_or_else(|| anyhow::anyhow!("Missing required parameter 'path'"))?
             .to_string();
 
-        if let Ok(val) = self
-            .ipc
-            .call_raw(&RpcRequest::OpenInTerminal { path: path.clone() })
-            .await
-        {
-            return Ok(val);
-        }
-
-        let opened_terminal = actions::open_in_terminal(&path)?;
-        Ok(json!({ "opened_terminal": opened_terminal }))
+        let scope = self.scope()?;
+        let target = scope.policy.authorize_terminal(&path)?;
+        let request = RpcRequest::OpenInTerminal { path: target };
+        run_action(&scope.ipc, &request, || {
+            let target = self.scope()?.policy.authorize_terminal(&path)?;
+            let opened_terminal = actions::open_in_terminal(&target)?;
+            Ok(json!({ "opened_terminal": opened_terminal }))
+        })
+        .await
     }
 
     async fn tool_index_status(&self) -> Result<Value> {
-        if let Ok(val) = self.ipc.call_raw(&RpcRequest::Status).await {
+        let RequestScope { cfg, ipc, .. } = self.scope()?;
+        if let Ok(val) = ipc.call_raw(&RpcRequest::Status).await {
             return Ok(val);
         }
 
-        let db_path = self.cfg.db_path();
+        let db_path = cfg.db_path();
         if db_path.exists() {
             let db = IndexDb::open_readonly(&db_path)?;
             let stats = db.stats()?;
             let mut tiers = Vec::with_capacity(3);
             for tier in IndexTier::ALL {
-                let tc = self.cfg.tiers.get(tier);
+                let tc = cfg.tiers.get(tier);
                 let ts = db.tier_stats(tier)?;
                 tiers.push(TierStatus {
                     tier,
@@ -540,9 +577,8 @@ impl McpServer {
                     realtime_watch: tc.realtime_watch,
                     sync_mode: tc.sync_mode,
                     interval_secs: tc.interval_secs,
-                    index_content: self.cfg.content_enabled_for_tier(tier),
-                    roots: self
-                        .cfg
+                    index_content: cfg.content_enabled_for_tier(tier),
+                    roots: cfg
                         .resolved_roots_for_tier(tier)
                         .into_iter()
                         .map(|p| p.to_string_lossy().to_string())
@@ -564,8 +600,7 @@ impl McpServer {
                 content_indexed_files: stats.content_indexed_files,
                 recent_changes_count: stats.recent_changes_count,
                 db_size_bytes: stats.db_size_bytes,
-                watched_roots: self
-                    .cfg
+                watched_roots: cfg
                     .resolved_roots()
                     .into_iter()
                     .map(|p| p.to_string_lossy().to_string())
@@ -574,7 +609,7 @@ impl McpServer {
                 last_scan_completed_at: stats.last_scan_completed_at,
                 last_scan_duration_ms: stats.last_scan_duration_ms,
                 current_scan_scanned: 0,
-                socket_path: self.cfg.socket_path().to_string_lossy().to_string(),
+                socket_path: cfg.socket_path().to_string_lossy().to_string(),
                 db_path: db_path.to_string_lossy().to_string(),
                 config_path: self.config_path.to_string_lossy().to_string(),
             };
@@ -598,9 +633,28 @@ impl McpServer {
             .and_then(|v| v.as_str())
             .and_then(IndexTier::from_str);
         let full = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
-        self.ipc
+        let scope = self.scope()?;
+        let path = path
+            .map(|raw| scope.policy.authorize(&raw))
+            .transpose()?
+            .map(|p| p.to_string_lossy().to_string());
+        scope
+            .ipc
             .call_raw(&RpcRequest::Reindex { path, tier, full })
             .await
+    }
+}
+
+/// Have the daemon perform a desktop action. `local` runs only if no daemon was there to receive the
+/// request: after any other failure the action may already have happened and must not be repeated.
+async fn run_action(
+    ipc: &IpcClient,
+    request: &RpcRequest,
+    local: impl FnOnce() -> Result<Value>,
+) -> Result<Value> {
+    match ipc.call_raw(request).await {
+        Err(e) if is_daemon_unreachable(&e) => local(),
+        outcome => outcome,
     }
 }
 
@@ -857,4 +911,55 @@ fn resource_definitions() -> Value {
             "mimeType": "application/json"
         }
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use tempfile::tempdir;
+
+    /// The local action is a counter, so nothing is ever opened.
+    async fn local_runs(socket: &Path) -> (usize, Result<Value>) {
+        let request = RpcRequest::RevealInFinder {
+            path: "/synthetic".to_string(),
+        };
+        let mut runs = 0;
+        let outcome = run_action(&IpcClient::new(socket.to_path_buf()), &request, || {
+            runs += 1;
+            Ok(json!("local"))
+        })
+        .await;
+        (runs, outcome)
+    }
+
+    #[tokio::test]
+    async fn actions_run_locally_only_if_the_daemon_was_never_reached() {
+        let ws = tempdir().unwrap();
+        let socket = ws.path().join("d.sock");
+        let (runs, outcome) = local_runs(&socket).await;
+        assert_eq!((runs, outcome.unwrap()), (1, json!("local")), "no socket");
+        drop(UnixListener::bind(&socket).unwrap());
+        let (runs, outcome) = local_runs(&socket).await;
+        assert_eq!((runs, outcome.unwrap()), (1, json!("local")), "refused");
+
+        // Error response, connection closed without a response, garbage
+        let replies = ["{\"ok\":\"false\",\"error\":\"boom\"}\n", "", "garbage\n"];
+        for reply in replies {
+            std::fs::remove_file(&socket).unwrap();
+            let listener = UnixListener::bind(&socket).unwrap();
+            let daemon = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                stream.write_all(reply.as_bytes()).unwrap();
+                line
+            });
+            let (runs, outcome) = local_runs(&socket).await;
+            assert!(daemon.join().unwrap().contains("/synthetic"));
+            assert_eq!(runs, 0, "{reply:?}");
+            assert!(outcome.is_err(), "{reply:?}");
+        }
+    }
 }

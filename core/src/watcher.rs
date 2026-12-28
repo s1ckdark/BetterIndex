@@ -131,6 +131,10 @@ pub fn start_watcher(db: Arc<Mutex<IndexDb>>, cfg: Config) -> Result<FsWatcherHa
     let realtime_roots = TierRouter::realtime_watch_roots(&cfg);
 
     for (tier, root) in &realtime_roots {
+        if matcher_init.is_forbidden(root) {
+            warn!("Not watching protected root: {}", root.display());
+            continue;
+        }
         #[cfg(target_os = "macos")]
         {
             if let Err(e) = watcher.watch(root, RecursiveMode::Recursive) {
@@ -157,7 +161,11 @@ pub fn start_watcher(db: Arc<Mutex<IndexDb>>, cfg: Config) -> Result<FsWatcherHa
                     "Watching [{}] root via inotify ({} dirs{}): {}",
                     tier.as_str(),
                     count,
-                    if hit_limit { ", watch limit reached" } else { "" },
+                    if hit_limit {
+                        ", watch limit reached"
+                    } else {
+                        ""
+                    },
                     root.display()
                 );
             } else {
@@ -209,13 +217,7 @@ pub fn start_watcher(db: Arc<Mutex<IndexDb>>, cfg: Config) -> Result<FsWatcherHa
             match ev_rx.recv_timeout(timeout) {
                 Ok(Ok(event)) => {
                     #[cfg(not(target_os = "macos"))]
-                    register_new_linux_dirs(
-                        &event,
-                        &watcher_for_thread,
-                        &cfg,
-                        &matcher,
-                        &router,
-                    );
+                    register_new_linux_dirs(&event, &watcher_for_thread, &cfg, &matcher, &router);
 
                     ingest_notify_event(
                         event,
@@ -397,10 +399,12 @@ fn ingest_notify_event(
                 );
             }
             if let Some(tier) = resolve_realtime_tier(&to, cfg, matcher, router) {
+                // Neither the name nor the location of a protected source may reach the history.
+                let old_path = (!matcher.is_forbidden(&from)).then_some(from);
                 queue_event(
                     to,
                     ChangeKind::Renamed,
-                    Some(from),
+                    old_path,
                     tier,
                     pending_by_tier,
                     first_event_at,
@@ -451,8 +455,14 @@ fn flush_pending(
     let drained: Vec<(PathBuf, PendingEvent)> = pending.drain().collect();
     let mut upserts = Vec::new();
     let mut deletes = Vec::new();
-    let mut change_logs: Vec<(String, ChangeKind, IndexTier, Option<String>, Option<i64>, bool)> =
-        Vec::new();
+    let mut change_logs: Vec<(
+        String,
+        ChangeKind,
+        IndexTier,
+        Option<String>,
+        Option<i64>,
+        bool,
+    )> = Vec::new();
 
     for (path, ev) in drained {
         if matcher.is_excluded(&path) {
