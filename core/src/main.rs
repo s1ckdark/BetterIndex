@@ -12,6 +12,8 @@ use betterindex::models::{
     ChangeEvent, ChangeKind, IndexStatus, IndexTier, RecentChangesQuery, RpcRequest, SearchMode,
     SearchQuery, SearchResponse, TierStatus,
 };
+use betterindex::private_fs;
+use betterindex::security::AccessPolicy;
 use chrono::{DateTime, Local, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
@@ -197,7 +199,8 @@ async fn main() -> Result<()> {
                 Ok(r) => r,
                 Err(_) => {
                     let db = IndexDb::open_readonly(&cfg.db_path())?;
-                    db.search(&req)?
+                    let policy = AccessPolicy::from_config(&cfg);
+                    db.search_filtered(&req, &|p| policy.allows_indexed(p))?
                 }
             };
 
@@ -249,7 +252,8 @@ async fn main() -> Result<()> {
                     Ok(ev) => ev,
                     Err(_) => {
                         let db = IndexDb::open_readonly(&cfg.db_path())?;
-                        db.recent_changes(&q)?
+                        let policy = AccessPolicy::from_config(&cfg);
+                        db.recent_changes_filtered(&q, &|p| policy.allows_indexed(p))?
                     }
                 };
 
@@ -395,6 +399,10 @@ async fn main() -> Result<()> {
             let cfg = Config::load_or_create(cfg_path)?;
             let ipc = IpcClient::new(cfg.socket_path());
             let tier_opt = tier.map(IndexTier::from);
+            // A relative path means the caller's directory, not the daemon's.
+            let path = path
+                .map(|p| std::path::absolute(expand_tilde(&p)))
+                .transpose()?;
             if ipc.ping().await {
                 let res = ipc
                     .call_raw(&RpcRequest::Reindex {
@@ -409,7 +417,8 @@ async fn main() -> Result<()> {
                 let db = Arc::new(Mutex::new(IndexDb::open(&cfg.db_path())?));
                 let progress = ScanProgress::default();
                 let summary = if let Some(p) = path {
-                    scan_specific_path(&db, &cfg, &expand_tilde(&p), full, &progress)?
+                    let target = AccessPolicy::from_config(&cfg).authorize(&p.to_string_lossy())?;
+                    scan_specific_path(&db, &cfg, &target, full, &progress)?
                 } else if let Some(t) = tier_opt {
                     scan_tier(&db, &cfg, t, full, &progress)?
                 } else {
@@ -493,7 +502,9 @@ fn install_launch_agent() -> Result<()> {
     let exe = std::env::current_exe()?.to_string_lossy().to_string();
     let cfg = Config::load_or_create(None)?;
     let log_dir = cfg.ensure_data_dir()?;
-    let log_path = log_dir.join("daemon.log").to_string_lossy().to_string();
+    let log_path = log_dir.join("daemon.log");
+    private_fs::open_private_file(&log_path)?; // launchd would create it world-readable
+    let log_path = log_path.to_string_lossy().to_string();
 
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -562,7 +573,10 @@ fn systemd_user_unit_path() -> Result<PathBuf> {
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".config")
     });
-    Ok(base.join("systemd").join("user").join("betterindex.service"))
+    Ok(base
+        .join("systemd")
+        .join("user")
+        .join("betterindex.service"))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -575,7 +589,9 @@ fn install_launch_agent() -> Result<()> {
     let exe = std::env::current_exe()?.to_string_lossy().to_string();
     let cfg = Config::load_or_create(None)?;
     let log_dir = cfg.ensure_data_dir()?;
-    let log_path = log_dir.join("daemon.log").to_string_lossy().to_string();
+    let log_path = log_dir.join("daemon.log");
+    private_fs::open_private_file(&log_path)?; // systemd would create it world-readable
+    let log_path = log_path.to_string_lossy().to_string();
 
     let escaped_exe = if exe.contains(' ') {
         format!("\"{exe}\"")

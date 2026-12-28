@@ -1,175 +1,89 @@
 # BetterIndex
 
-**Spotlight-fast macOS & Ubuntu/Linux file indexer, real-time FSEvents/inotify tracker, ELK-style Hot/Warm/Cold tier scheduler, native Quick Launcher (SwiftUI on macOS / GTK4 + libadwaita on Ubuntu), and MCP (Model Context Protocol) server.**
+<img src="linux-app/assets/com.betterindex.app.svg" width="96" height="96" alt="BetterIndex" align="right">
 
-macOS Spotlight처럼 로컬 파일을 초고속 인덱싱하고 실시간 변경 사항을 추적하며, **공용 Rust 백그라운드 인덱서 + OS 네이티브 퀵 런처(macOS SwiftUI / Ubuntu GTK4+libadwaita) + MCP 서버**를 하나로 통합해 AI 에이전트(Antigravity, Codex, Claude Code, Cursor, Claude Desktop)와 사용자가 밀리초 단위로 파일을 찾고, 문서 본문을 읽고, 바로 열거나 파일 관리자(Finder / Nautilus·Files)로 이동할 수 있는 크로스플랫폼 데스크톱 앱입니다.
+**macOS와 Linux에서 파일 이름, 한글 초성, 문서 본문을 검색하는 로컬 파일 인덱서입니다.**
 
----
+`보고서.md`는 `ㅂㄱㅅ`으로, 파일 이름이 기억나지 않는 계약서는 본문에 있는 `손해배상`으로 찾을 수 있습니다. 퀵 런처, CLI, MCP 클라이언트가 하나의 Rust 인덱서와 SQLite 색인을 공유합니다.
 
-## 주요 기능 (Features)
+**[다운로드](https://github.com/s1ckdark/BetterIndex/releases/latest) · [설치](#설치) · [검색과 단축키](#검색과-단축키) · [색인 설정](#색인-설정) · [MCP 연결](#mcp-연결) · [보안과 업데이트](#보안과-업데이트) · [성능 측정](#성능-측정)**
 
-### 1. ELK 스타일 Hot / Warm / Cold 티어 인덱싱
-디렉터리의 사용 빈도에 따라 실시간 감시 여부, 증분/주기 스캔 전략, 전문 검색(FTS5) 여부를 독립적으로 제어합니다.
+## 설치
 
-| 티어 | 기본 용도 | 실시간 감시 (FSEvents / inotify) | 주기적 스캔 | 전문 검색 (FTS5) |
-| --- | --- | :---: | --- | :---: |
-| **Hot** | 핵심 작업 폴더 (`Desktop`, `Documents`, `Downloads`, `Projects` 등) | ON (`200ms`) | 증분 (`incremental`) / 5분 | ON (검색 랭킹 우선) |
-| **Warm** | 일반 홈 폴더 (`~`, 하위 Hot/Cold 경로 자동 제외) | ON (`1000ms`, 토글 가능) | 증분 (`incremental`) / 30분 | ON |
-| **Cold** | 아카이브·백업·외장 드라이브 (`Pictures`, `Movies`, `/Volumes/...`, `/mnt/...`) | OFF (리소스 부담 0) | 주기 전체 (`periodic_full`) / 24시간 | OFF (메타데이터 전용, 토글 가능) |
+### 릴리스 파일로 설치
 
-- **최장 경로 우선(Longest-Prefix) 라우팅**: `~`를 Warm으로 두고 하위 `~/Documents`를 Hot, `~/Documents/Archive`를 Cold로 설정해도 중복 인덱싱이나 상호 오삭제 없이 정확히 분리됩니다.
-- **Linux `inotify` 제외 경로 최적화**: Linux에서는 `node_modules`, `.git`, `.cache`, `snap` 및 비실시간 Cold 서브트리에 아예 `inotify` watch를 등록하지 않아 `max_user_watches` 소모를 최소화하며, 새로 생성되는 하위 폴더는 자동으로 실시간 watch에 편입됩니다.
-- **macOS iCloud 클라우드 전용 파일(`SF_DATALESS`) 보호**: iCloud Drive 스텁 파일을 읽으며 원치 않는 다운로드를 유발하지 않고 메타데이터만 안전하게 인덱싱합니다.
+[GitHub Releases](https://github.com/s1ckdark/BetterIndex/releases/latest)에서 운영체제에 맞는 파일을 받으세요. 기존 사용자는 먼저 [업데이트 절차](#이전-버전에서-업데이트)를 확인하세요.
 
-### 2. 초고속 검색 + 문서 텍스트 추출기 (PDF · Office · 한글 HWPX)
-- **SQLite WAL + FTS5 + B-tree 범위 인덱스**: 읽기/쓰기 연결 분리 WAL로 인덱싱 중에도 검색 지연 최소화
-- **한글 검색 최적화**: macOS NFD 유니코드를 NFC로 자동 정규화하고 **한글 초성 검색**(`ㅂㄱㅅ` → `보고서.md`) 지원
-- **내장 문서 본문 추출기**:
-  - **PDF** (`.pdf`): macOS 네이티브 `PDFKit.framework` / Ubuntu `poppler-utils`(`pdftotext`, 한글 CIDFont 안정 추출) + 순수 Rust 폴백
-  - **Microsoft Office**: `.docx` (본문·머리글/바닥글·각주), `.xlsx` (시트명·공유 문자열·셀 값), `.pptx` (슬라이드·발표자 노트)
-  - **한글 HWPX** (`.hwpx`): KS X 6101 OWPML `Contents/section*.xml` 본문·표 추출
-  - **기타**: `.odt`, `.ods`, `.odp`, `.rtf` 및 주요 코드·마크다운·텍스트·설정 파일
+| 환경 | 파일 | 설치 방법 |
+|---|---|---|
+| macOS 14 이상 · Apple Silicon / Intel | `BetterIndex-0.1.0-macOS-universal.dmg` | 디스크 이미지를 열고 BetterIndex를 응용 프로그램 폴더로 복사 |
+| Debian 계열 Linux · x86-64 | `betterindex_0.1.0_amd64.deb` | 아래 명령으로 패키지 설치 |
+| Debian 계열 Linux · ARM64 | `betterindex_0.1.0_arm64.deb` | 아래 명령으로 패키지 설치 |
 
-### 3. OS 네이티브 메뉴바/트레이 & Spotlight 스타일 퀵 런처
-- **macOS (`app/` — SwiftUI)**: `MenuBarExtra` + 플로팅 `NSPanel` + Carbon 커스텀 글로벌 단축키(`⌥Space`) + Quick Look(`⌘Y`)
-- **Ubuntu/Linux (`linux-app/` — GTK4 + libadwaita)**: StatusNotifierItem/AppIndicator 시스템 트레이 + 플로팅 `AdwWindow` + 단일 인스턴스 `--toggle` IPC(Wayland & X11 완벽 지원) + GNOME `gsettings` 커스텀 단축키 레코더(`Alt+Space`) + `systemd --user` & XDG Autostart
-- **실시간 다국어 지원**: **시스템 자동 / 한국어 / English / 日本語** 앱 재시작 없이 즉시 전환
-- **한글 IME 안전 키보드 내비게이션**:
-  - macOS: `↵` 열기 · `⌘↵` Finder 이동 · `⌘C` 경로 복사 · `⌘T` 터미널 · `⌘Y` Quick Look · `Tab` 모드 전환 · `Esc` 닫기
-  - Ubuntu: `↵` 열기 · `Ctrl+↵` 파일 관리자(Nautilus/Dolphin)에서 선택 · `Ctrl+Shift+C`(또는 `Ctrl+C`) 경로 복사 · `Ctrl+T` 터미널 · `Tab` 모드 전환 · `Esc` 닫기
-- **실시간 문서 미리보기**: 퀵 런처에서 PDF/DOCX/XLSX/PPTX/HWPX 선택 시 우측 패널에 추출 본문 즉시 표시
+macOS 앱은 임시 서명되어 있고 Apple 공증을 받지 않아 Gatekeeper가 실행을 차단할 수 있습니다. DMG에서 복사한 경우 CLI는 `/Applications/BetterIndex.app/Contents/MacOS/betterindex`에 있습니다. 아래의 `~/.local/bin` 링크는 소스에서 `make install`을 실행할 때 생성됩니다.
 
-### 4. 내장 MCP 서버 (`betterindex mcp`)
-단일 백그라운드 데몬(`betterindex.sock`)을 모든 AI 클라이언트가 공유하므로 여러 MCP 클라이언트를 동시에 연결해도 중복 인덱싱이 발생하지 않습니다.
+Linux에서는 다운로드한 파일이 있는 디렉터리에서 실행하세요.
 
-| MCP Tool | 설명 |
-| --- | --- |
-| `search_files` | 파일명·경로·한글 초성·문서/코드 전문(FTS5) 검색 (`tiers`, 확장자, 경로, 수정시간 필터 지원) |
-| `get_document_text` | PDF·DOCX·XLSX·PPTX·HWPX·ODF·RTF·텍스트 본문 추출 (FTS 인덱스 캐시 우선, Cold 티어도 온디맨드 추출) |
-| `recent_changes` | FSEvents(macOS) / inotify(Linux) 실시간 파일 생성/수정/이동/삭제 이력 조회 |
-| `get_file_info` | 특정 파일의 티어(hot/warm/cold), 메타데이터, 인덱싱 상태, 최근 변경 이력 조회 |
-| `open_file` | OS 기본 앱 또는 지정 앱(`Cursor`, `code`, `Preview`, `evince` 등)으로 파일 바로 열기 |
-| `reveal_in_finder` | Finder(`open -R`) 또는 Linux 파일 관리자(D-Bus `FileManager1.ShowItems` — Nautilus/Dolphin/Nemo)에서 파일 선택 상태로 열기 |
-| `open_in_terminal` | 해당 폴더(또는 파일의 상위 폴더)에서 터미널 열기 (`Terminal.app` / `gnome-terminal`·`ptyxis`·`$TERMINAL`) |
-| `index_status` | 데몬 실행 여부 및 Hot/Warm/Cold 티어별 항목 수·스케줄·다음 스캔 시각 확인 |
-| `reindex_path` | 특정 폴더, 특정 티어(`hot`/`warm`/`cold`), 또는 전체 티어 즉시 증분/전체 재인덱싱 |
-
----
-
-## 실측 벤치마크 (Apple Silicon macOS, 실제 파일 83,395개 기준)
-
-| 측정 항목 | 결과 | 비고 |
-| --- | ---: | --- |
-| 초기 전체 인덱싱 (83,395개 항목) | **3.92초** | **21,267 entries/sec** (Hot 376ms · Warm 79,834개 2.79s · Cold 128ms) |
-| 증분 재인덱싱 (Hot 2,837개 / Warm 79,834개) | **64 ms / 856 ms** | `mtime`/`size` 비교로 미변경 파일·문서 재파싱 스킵 |
-| 파일명 검색 (`~/Documents` 79,834개 대상) | **0.74 ms ~ 2.06 ms** | macOS `mdfind` 대비 **61~75배**, `find` 대비 **1,233~3,862배** 빠름 |
-| MCP `search_files` (stdio 영속 파이프 P50) | **0.46 ms ~ 0.64 ms** | 파일명 0.64 ms / FTS5 전문 0.46 ms |
-| MCP `get_document_text` (PDF/DOCX/XLSX/PPTX) | **0.11 ms ~ 0.25 ms** | 인덱스 캐시 기준 |
-| 실시간 FSEvents 반영 지연 (Hot `debounce=200ms`) | **~226 ms** | 디바운스 제외 실질 처리 **~26 ms** (Cold 티어는 실시간 이벤트 0건 무시) |
-
----
-
-## 아키텍처 (Architecture)
-
-```text
-BetterIndex/
-├── core/                         # 크로스플랫폼 Rust 코어 단일 바이너리 (betterindex)
-│   ├── build.rs                  # macOS 전용 PDFKit.framework 네이티브 브리지 빌드
-│   ├── native/pdf_extract.m      # macOS Objective-C ARC PDFKit 텍스트 추출기
-│   ├── src/
-│   │   ├── config.rs             # Hot/Warm/Cold 티어 설정 & Longest-Prefix TierRouter
-│   │   ├── db.rs                 # SQLite WAL + FTS5 (trigram 파일명 + unicode61 본문) + B-tree 범위 스캔
-│   │   ├── extract.rs            # PDF (PDFKit / Poppler pdftotext) · DOCX · XLSX · PPTX · HWPX · ODF · RTF
-│   │   ├── indexer.rs            # 병렬 스캐너 + 증분 갱신 + SF_DATALESS 보호 + 고아/삭제 정리
-│   │   ├── watcher.rs            # macOS FSEvents / Linux 제외-인지 inotify 실시간 감시 + 변경 이력
-│   │   ├── daemon.rs             # 단일 인스턴스 락(daemon.lock) + 티어 스케줄러 + UDS IPC + SIGTERM 처리
-│   │   ├── mcp.rs                # MCP stdio JSON-RPC 2.0 서버 (9개 도구 + 2개 리소스)
-│   │   ├── actions.rs            # macOS open / Linux xdg-open · D-Bus FileManager1 · 터미널 액션
-│   │   └── main.rs               # CLI (daemon, mcp, search, recent, status, reindex, install-agent, ...)
-│   └── tests/                    # 티어 라우팅, 실시간 감시, MCP, 문서 추출 통합 테스트
-├── app/                          # macOS SwiftUI 네이티브 앱 (BetterIndexApp)
-├── linux-app/                    # Ubuntu/Linux GTK4 + libadwaita 네이티브 앱 (betterindex-app)
-│   ├── assets/                   # .desktop 엔트리 & SVG 아이콘
-│   └── src/
-│       ├── main.rs               # AdwApplication 단일 인스턴스 (--toggle/--settings/--recent/--background)
-│       ├── launcher.rs           # Spotlight형 플로팅 런처 + 실시간 문서 미리보기 + IME 안전 내비게이션
-│       ├── settings.rs           # 4탭 설정 UI (티어 · 제외/FTS · MCP · GNOME 단축키/언어/systemd)
-│       ├── tray.rs               # StatusNotifierItem / Ubuntu AppIndicator 시스템 트레이
-│       ├── shortcut.rs           # GNOME gsettings 커스텀 글로벌 단축키 레코더 (Wayland/X11 지원)
-│       ├── ipc_client.rs         # UDS 데몬 통신 + systemd --user / XDG Autostart 관리
-│       ├── ui_prefs.rs           # ~/.config/betterindex/ui.toml 저장
-│       └── l10n.rs               # 시스템 자동 / 한국어 / English / 日本語 실시간 로컬라이제이션
-├── scripts/
-│   ├── build-app.sh              # macOS Release 빌드 → dist/BetterIndex.app 번들링 & 서명
-│   ├── build-linux.sh            # Ubuntu/Linux Release 빌드 → dist/linux/ 스테이징
-│   ├── install-linux.sh          # Ubuntu 로컬 설치 (~/.local/bin, .desktop, systemd, Alt+Space 단축키)
-│   └── package-deb.sh            # Ubuntu/Debian .deb 패키지 생성 (dist/betterindex_0.1.0_<arch>.deb)
-└── Makefile
+```bash
+sudo apt install ./betterindex_0.1.0_$(dpkg --print-architecture).deb
+systemctl --user enable --now betterindex.service
+betterindex-app --background &
 ```
 
----
+같은 릴리스의 `SHA256SUMS.txt`와 파일 해시를 비교하려면 macOS에서 `shasum -a 256 *.dmg`, Linux에서 `sha256sum *.deb`를 실행하세요.
 
-## 빠른 시작 (Quick Start)
+### 소스에서 빌드
 
-### macOS (14.0+, Apple Silicon / Intel)
-
-**요구 사항**: Rust toolchain (`cargo`), Xcode Command Line Tools (`swift`, `clang`)
+Rust와 Cargo가 필요합니다. 이 저장소는 Rust 1.92로 빌드와 테스트를 확인했습니다.
 
 ```bash
 git clone https://github.com/s1ckdark/BetterIndex.git
 cd BetterIndex
-
-# 테스트 실행
-make test
-
-# 릴리스 빌드 & dist/BetterIndex.app 생성
-make app
-
-# /Applications/BetterIndex.app 설치 + ~/.local/bin/betterindex 심볼릭 링크 생성
-make install
-
-# 로그인 시 백그라운드 인덱서 데몬 자동 실행 등록 (LaunchAgent)
-~/.local/bin/betterindex install-agent
-
-# 메뉴바 앱 실행 (기본 단축키: ⌥Space)
-open /Applications/BetterIndex.app
 ```
 
-> **macOS 권한 안내**: `Desktop`, `Documents`, `Downloads` 및 외장 드라이브를 팝업 없이 인덱싱하려면 **시스템 설정 → 개인정보 보호 및 보안 → 전체 디스크 접근 권한**에 `/Applications/BetterIndex.app`을 추가하는 것을 권장합니다.
+### macOS 14 이상
 
----
+Swift와 Clang을 사용할 수 있는 Xcode 또는 Command Line Tools가 필요합니다.
 
-### Ubuntu / Linux (Ubuntu 24.04 LTS+ 권장, GNOME Wayland & X11 지원)
+```bash
+make test
+make app
+open dist/BetterIndex.app
+```
 
-**1. 시스템 의존성 설치**
+`make app`은 [앱 아이콘](app/Resources/AppIcon.icns), 메뉴 막대 앱, CLI를 하나의 번들로 만들고 로컬 임시 서명(ad hoc)을 적용합니다. 서명에 실패하면 빌드가 중단됩니다. 이 절차에는 Developer ID 서명과 공증이 포함되지 않습니다.
+
+응용 프로그램 폴더에 설치하려면 테스트로 실행한 앱을 종료하고 다음 명령을 실행하세요. **`make install`은 기존 `/Applications/BetterIndex.app`을 교체**하고 `~/.local/bin/betterindex`를 새 번들에 연결합니다.
+
+```bash
+make install
+~/.local/bin/betterindex install-agent
+open /Applications/BetterIndex.app
+~/.local/bin/betterindex status
+```
+
+`install-agent`는 로그인 시 인덱서를 실행하는 LaunchAgent를 등록합니다. 앱에서 접근해야 하는 폴더에만 macOS 파일 접근 권한을 허용하세요.
+
+### Ubuntu / Linux
+
+GTK 4.10 이상과 libadwaita 1.4 이상이 필요합니다. Ubuntu 24.04 LTS에서 사용할 패키지는 다음과 같습니다.
 
 ```bash
 sudo apt update
-sudo apt install -y \
-  build-essential pkg-config \
-  libgtk-4-dev libadwaita-1-dev libdbus-1-dev \
-  poppler-utils xdg-utils desktop-file-utils
-```
-
-*(Rust가 없다면 `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh` 로 설치하세요.)*
-
-**2. 빌드 및 원클릭 설치 (`~/.local/bin`, `systemd --user`, GNOME `Alt+Space` 단축키 자동 등록)**
-
-```bash
-git clone https://github.com/s1ckdark/BetterIndex.git
-cd BetterIndex
-
-# 테스트 실행 (core + linux-app)
+sudo apt install -y build-essential pkg-config libgtk-4-dev libadwaita-1-dev \
+  libdbus-1-dev poppler-utils xdg-utils desktop-file-utils
 make test
-
-# 릴리스 빌드 및 설치 (바이너리 + .desktop + 아이콘 + systemd --user + Alt+Space)
 make install
-
-# 시스템 트레이 백그라운드 실행 (로그인 시 자동 실행됨)
 ~/.local/bin/betterindex-app --background &
+~/.local/bin/betterindex status
 ```
 
-**또는 `.deb` 패키지로 빌드 & 설치**
+사용자 설치는 `~/.local/bin`에 두 실행 파일을 복사하고 데스크톱 항목, 아이콘, 자동 시작 항목과 systemd 사용자 서비스를 설정합니다. GNOME에서는 `Alt+Space` 등록을 시도합니다. 다른 데스크톱 환경에서는 원하는 단축키에 `betterindex-app --toggle`을 연결하세요.
+
+<details>
+<summary>Debian 패키지 또는 GUI 없는 환경에서 설치</summary>
+
+사용자 설치 대신 `.deb` 패키지를 사용하려면 저장소 루트에서 실행합니다.
 
 ```bash
 make linux-deb
@@ -178,83 +92,175 @@ systemctl --user enable --now betterindex.service
 betterindex-app --background &
 ```
 
-**Ubuntu 참고 사항**
-- **Wayland 글로벌 단축키**: Wayland는 보안상 앱의 전역 키 가로채기를 제한하므로, BetterIndex는 GNOME 커스텀 단축키(`Alt+Space` → `betterindex-app --toggle`)를 등록해 단일 인스턴스 D-Bus 신호로 10ms 이내에 런처를 토글합니다. KDE/XFCE/Sway/Hyprland에서는 데스크톱 단축키 설정에 `betterindex-app --toggle`을 연결하면 동일하게 동작합니다.
-- **대규모 홈 폴더 `inotify` 한도**: 매우 많은 폴더를 Warm/Hot 실시간 감시할 때 로그에 `inotify watch limit reached`가 보이면 아래 명령으로 한도를 늘릴 수 있습니다:
-  ```bash
-  echo "fs.inotify.max_user_watches=524288" | sudo tee /etc/sysctl.d/99-betterindex.conf
-  sudo sysctl --system
-  ```
-- **Ubuntu 서버 / WSL2 (헤드리스)**: GUI 없이 코어 CLI·데몬·MCP 서버만 빌드해 사용할 수도 있습니다:
-  ```bash
-  cd core && cargo build --release
-  install -m 0755 target/release/betterindex ~/.local/bin/betterindex
-  betterindex install-agent
-  ```
+CLI와 MCP 서버만 필요하면 Rust 코어만 빌드할 수 있습니다. Linux에서 PDF 본문을 추출하려면 `poppler-utils`도 설치하세요.
 
----
-
-## MCP 클라이언트 연결 방법
-
-`make mcp-config` 실행 또는 앱(메뉴바 / 트레이 / 설정의 **MCP 연동** 탭)에서 **설정 JSON 복사**를 클릭하면 현재 OS의 바이너리 경로가 반영된 JSON을 바로 얻을 수 있습니다.
-
-### Codex CLI
 ```bash
-# macOS
-codex mcp add betterindex -- /Applications/BetterIndex.app/Contents/MacOS/betterindex mcp
-
-# Ubuntu / Linux
-codex mcp add betterindex -- "$HOME/.local/bin/betterindex" mcp
+cargo build --release --locked --manifest-path core/Cargo.toml
+mkdir -p ~/.local/bin
+install -m 0755 core/target/release/betterindex ~/.local/bin/betterindex
+~/.local/bin/betterindex install-agent
 ```
 
-### Claude Code
-```bash
-# macOS
-claude mcp add --scope user betterindex -- /Applications/BetterIndex.app/Contents/MacOS/betterindex mcp
+</details>
 
-# Ubuntu / Linux
-claude mcp add --scope user betterindex -- "$HOME/.local/bin/betterindex" mcp
+## 검색과 단축키
+
+기본 단축키는 macOS에서 `⌥Space`, GNOME에서 `Alt+Space`입니다. 검색 결과에서 문서 본문을 미리 보고 파일을 열거나 해당 폴더로 이동할 수 있습니다. 앱 언어는 한국어, 영어, 일본어 또는 시스템 설정을 따르도록 선택할 수 있습니다.
+
+| 동작 | macOS | Linux |
+|---|---|---|
+| 열기 | Enter | Enter |
+| Finder 또는 파일 관리자에서 표시 | ⌘Enter | Ctrl+Enter |
+| 경로 복사 | ⌘C | Ctrl+Shift+C 또는 Ctrl+C |
+| 터미널 열기 | ⌘T | Ctrl+T |
+| Quick Look | ⌘Y | — |
+| 검색 모드 전환 / 닫기 | Tab / Esc | Tab / Esc |
+
+### CLI
+
+`~/.local/bin`이 `PATH`에 있으면 다음 예제를 그대로 사용할 수 있습니다. 처음 실행한 뒤에는 `status`에서 색인 진행 상태와 등록 폴더를 확인하세요.
+
+```bash
+betterindex status
+betterindex search "계획서"
+betterindex search "ㅂㄱㅅ" --mode name --tier hot
+betterindex search "손해배상" --mode content --ext hwpx --ext pdf
+betterindex search "회의록" --limit 10 --json
+betterindex recent --minutes 30 --tier hot
+betterindex reindex --tier hot
+betterindex reindex --tier cold --full
+betterindex reveal ~/Documents/report.pdf
+betterindex open ~/Documents/report.pdf
 ```
 
-### Antigravity (`~/.gemini/config/mcp_config.json`) · Cursor (`~/.cursor/mcp.json`) · Claude Desktop
+**본문 검색 지원 형식**은 PDF, Office(`.docx`, `.xlsx`, `.pptx`), 한글 HWPX, OpenDocument(`.odt`, `.ods`, `.odp`), RTF와 일반 텍스트·코드입니다. macOS는 PDFKit, Linux는 `pdftotext`를 사용합니다. 파일명은 유니코드 정규화를 거쳐 macOS의 분해형 한글도 검색할 수 있습니다.
+
+## 색인 설정
+
+설정 파일은 `~/.config/betterindex/config.toml`입니다. 폴더마다 변경 감시, 정기 스캔, 본문 색인 여부를 독립적으로 선택할 수 있습니다. 기본 Warm 범위에는 홈 폴더가 포함되므로 필요한 폴더와 제외 규칙을 확인하세요.
+
+| 등급 | 기본 대상 | 실시간 감시 | 정기 스캔 | 본문 색인 |
+|---|---|---|---|---|
+| Hot | 존재하는 주요 작업 폴더 | 켜짐 · 200ms | 5분마다 증분 | 켜짐 |
+| Warm | 홈 폴더 | 켜짐 · 1초 | 30분마다 증분 | 켜짐 |
+| Cold | 직접 등록한 보관 폴더 | 꺼짐 | 24시간마다 전체 | 꺼짐 |
+
+- **폴더가 겹치면** 가장 구체적인 경로가 우선합니다. 예를 들어 `~`가 Warm, `~/Documents`가 Hot, `~/Documents/Archive`가 Cold라면 보관 폴더에는 Cold 정책이 적용됩니다.
+- **증분 스캔**은 바뀌지 않은 파일 행을 다시 쓰지 않습니다. 실시간 변경과 스캔이 겹치면 최신 기록을 보호하고, 읽지 못한 폴더의 항목은 다음 정상 스캔까지 보존합니다.
+- **경로 비교**에서 `%`와 `_`는 파일명 그대로 처리합니다. 예를 들어 `plans_2026`을 다시 스캔해도 `plansX2026`의 항목을 지우지 않습니다.
+- macOS는 FSEvents를 사용하며, iCloud에만 있는 파일은 정기 스캔에서 본문을 내려받지 않습니다. Linux는 inotify를 사용하며 제외 폴더를 감시 대상에서 뺍니다.
+
+## MCP 연결
+
+앱의 **MCP 연동** 화면 또는 저장소 루트에서 `make mcp-config`를 실행해 설정을 확인하세요. 아래에서 설치 방식에 맞게 실행 파일을 정한 뒤 사용하는 클라이언트의 등록 명령만 실행합니다.
+
+```bash
+# macOS 앱
+BIN=/Applications/BetterIndex.app/Contents/MacOS/betterindex
+# Linux 사용자 설치는 BIN="$HOME/.local/bin/betterindex"
+# Linux 패키지 설치는 BIN=/usr/bin/betterindex
+
+# Codex CLI
+codex mcp add betterindex -- "$BIN" mcp
+
+# Claude Code
+claude mcp add --scope user betterindex -- "$BIN" mcp
+```
+
+JSON 설정을 쓰는 클라이언트에서는 `command`에 실행 파일의 절대 경로를 넣습니다. macOS 설치 예시는 다음과 같습니다.
+
 ```json
 {
   "mcpServers": {
     "betterindex": {
-      "command": "/home/<user>/.local/bin/betterindex",
+      "command": "/Applications/BetterIndex.app/Contents/MacOS/betterindex",
       "args": ["mcp"]
     }
   }
 }
 ```
-*(macOS에서는 `"/Applications/BetterIndex.app/Contents/MacOS/betterindex"` 경로 사용)*
 
----
+Linux 사용자 설치 경로는 `~/.local/bin/betterindex`, 패키지 설치 경로는 `/usr/bin/betterindex`입니다. JSON에서는 `~`를 실제 홈 디렉터리 경로로 바꿔 주세요.
 
-## CLI 사용 예시
+| 도구 | 기능 |
+|---|---|
+| `search_files` | 파일명·경로·초성·본문 검색과 등급·확장자·수정 시각 필터 |
+| `get_document_text` | 색인된 본문을 우선 반환하고 허용된 문서는 필요할 때 직접 추출 |
+| `recent_changes` | 최근 생성·수정·이동·삭제 이력 조회 |
+| `get_file_info` | 파일 정보, 등급, 색인 상태와 최근 변경 이력 조회 |
+| `open_file` | 기본 앱 또는 지정한 앱으로 파일 열기 |
+| `reveal_in_finder` | Finder 또는 Linux 파일 관리자에서 항목 표시 |
+| `open_in_terminal` | 허용된 폴더에서 터미널 열기 |
+| `index_status` | 데몬 상태, 등급별 항목 수와 스캔 일정 조회 |
+| `reindex_path` | 허용된 경로, 특정 등급 또는 전체 재색인 요청 |
+
+상태와 변경 이력은 `betterindex://status`, `betterindex://recent-changes` 리소스로도 조회할 수 있습니다.
+
+## 보안과 업데이트
+
+**색인은 로컬 SQLite에 저장됩니다.** MCP 도구가 반환한 경로·검색 결과·문서 본문은 호출한 클라이언트에 전달됩니다. 사용할 클라이언트와 도구 승인 설정을 확인하세요. 특히 Cold에서 본문 색인을 꺼도 허용된 문서는 `get_document_text`로 직접 읽을 수 있습니다. 읽기까지 제한할 폴더는 색인 범위에서 제거하거나 제외 규칙에 추가하세요.
+
+### 민감 경로 보호
+
+사용자가 저장한 `exclude_patterns`와 별개로 아래 이름을 경로 요소 단위로 검사합니다. ASCII 대소문자를 구분하지 않으며 하위 항목에도 적용합니다.
+
+| 종류 | 기본 차단 대상 |
+|---|---|
+| 환경 파일 | `.env`, `.env.*`, `*.env`. 단, `.env.example`, `.env.sample`, `.env.template`은 강제 제외의 예외입니다. |
+| 인증 설정 | `auth.json`, `credentials.json`, `service-account.json`, `application_default_credentials.json`, `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials` |
+| 개인 키·인증서 | `id_rsa`, `id_ed25519`, `id_dsa`, `id_ecdsa`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.kdbx`, `*.jks` |
+| 자격증명 폴더 | `.ssh`, `.aws`, `.gnupg`, `.kube` |
+
+`.key` 확장자를 쓰는 Keynote 문서도 제외됩니다. 이 규칙은 파일 이름을 기준으로 하므로 예제 파일이나 다른 이름의 복사본에 비밀값을 저장하지 마세요.
+
+MCP와 데몬은 경로를 지정한 요청에 대해 활성 폴더 범위와 제외 규칙을 확인합니다. CLI의 `reindex <경로>`에도 같은 제한이 적용됩니다. 데스크톱 동작은 데몬이 이미 요청을 받은 뒤 오류가 발생해도 로컬에서 다시 실행하지 않습니다.
+
+### 저장 위치와 권한
+
+| 항목 | 위치 |
+|---|---|
+| macOS 데이터 | `~/Library/Application Support/BetterIndex/` |
+| Linux 데이터 | `~/.local/share/BetterIndex/` (기본값) |
+| 인덱서 설정 | `~/.config/betterindex/config.toml` |
+
+전용 데이터 폴더는 `0700`, DB와 보조 파일, 로그, PID, 잠금 파일, 설정 파일, 유닉스 소켓은 `0600` 권한으로 보호합니다. 기존 공유 폴더의 권한은 유지합니다. 데몬은 소켓에 연결한 사용자의 ID를 확인하고 종료할 때 자신이 만든 소켓과 PID 파일만 정리합니다.
+
+### 이전 버전에서 업데이트
+
+1. 사용 중인 앱과 BetterIndex MCP 연결을 종료하고, 기존과 같은 설치 방식으로 새 버전을 설치하세요.
+2. 인덱서를 다시 시작하세요. macOS에서 LaunchAgent가 등록된 경우 `launchctl kill SIGTERM "gui/$(id -u)/com.betterindex.daemon"`을 실행하면 `KeepAlive`가 새 프로세스를 시작합니다. Linux 사용자 서비스는 `systemctl --user restart betterindex.service`로 다시 시작합니다.
+3. 앱을 열고 `betterindex status`에서 데몬 상태를 확인한 뒤 MCP 클라이언트를 다시 연결하세요. 기존 연결을 유지하면 이전 버전의 MCP 서버가 계속 실행될 수 있습니다.
+
+새 버전이 처음으로 DB를 쓰기 모드로 열 때 민감한 파일의 메타데이터, 파일명·본문 검색 행, 관련 변경 이력을 한 번 정리합니다. **원본 파일은 그대로 유지됩니다.** 이 과정은 논리 삭제이므로 DB의 빈 페이지, WAL, 백업이나 스냅샷에 과거 내용이 남을 수 있습니다.
+
+## 성능 측정
+
+Apple Silicon Mac에서 12개 폴더에 파일 24,002개를 두고, 같은 초기 DB의 사본을 사용해 변경 없는 Hot 등급 스캔을 비교했습니다. 각 릴리스 빌드를 한 번씩 예열한 뒤 실행 순서를 번갈아 바꿔 6회씩 측정했습니다.
+
+| 항목 | 증분 스캔 최적화 빌드 | 보안 정책 적용 빌드 |
+|---|---:|---:|
+| 증분 스캔 중앙값 | 141ms | 142ms |
+| 갱신한 파일 행 | 0건 | 0건 |
+| 정리한 파일 행 | 0건 | 0건 |
+
+두 빌드의 파일 정보와 파일명·본문 검색 행이 일치했습니다. 이 측정은 민감 파일이 없는 합성 데이터의 반복 스캔을 대상으로 합니다. 초기 색인이나 업데이트 직후의 일회성 정리 시간은 포함하지 않습니다.
+
+## 개발 및 검증
 
 ```bash
-betterindex status
-betterindex search "계획서"
-betterindex search "ㅂㄱㅅ" --tier hot
-betterindex search "손해배상" --mode content --ext hwpx --ext pdf
-betterindex recent --minutes 30 --tier hot
-betterindex reindex --tier hot
-betterindex reindex --tier cold --full
-betterindex reveal ~/Documents/report.pdf
-betterindex open ~/Documents/report.pdf --app code
+cargo test --locked --manifest-path core/Cargo.toml
+cargo test --release --locked --manifest-path core/Cargo.toml
+cargo clippy --locked --manifest-path core/Cargo.toml --all-targets
 ```
 
----
-
-## 데이터 저장 위치 및 보안
-
-- **설정 파일**: `~/.config/betterindex/config.toml` (GUI 환경설정: `~/.config/betterindex/ui.toml`)
-- **데이터 디렉터리**:
-  - macOS: `~/Library/Application Support/BetterIndex/` (`index.db`, `betterindex.sock`, `daemon.lock`, `daemon.log`)
-  - Ubuntu/Linux: `~/.local/share/BetterIndex/` (`index.db`, `betterindex.sock`, `daemon.lock`, `daemon.log`)
-- **로컬 전용 보안**: 모든 인덱스 데이터는 로컬 SQLite에만 저장되며 외부로 전송되지 않습니다. Unix Domain Socket은 소유자 전용(`0600`) 권한으로 생성되고, `daemon.lock` OS 파일 락으로 단일 데몬 실행을 보장합니다.
+| 구성 요소 | 주요 코드 |
+|---|---|
+| 경로 정책과 상태 파일 | [security.rs](core/src/security.rs), [private_fs.rs](core/src/private_fs.rs) |
+| 색인과 검색 | [indexer.rs](core/src/indexer.rs), [watcher.rs](core/src/watcher.rs), [db.rs](core/src/db.rs), [extract.rs](core/src/extract.rs) |
+| 데몬과 클라이언트 통신 | [daemon.rs](core/src/daemon.rs), [ipc.rs](core/src/ipc.rs), [mcp.rs](core/src/mcp.rs) |
+| 네이티브 앱 | [macOS SwiftUI](app/Sources/BetterIndexApp), [Linux GTK4](linux-app/src) |
+| 회귀 테스트 | [보안](core/tests/security_test.rs), [색인·감시](core/tests/integration_test.rs), [문서 추출](core/tests/document_extraction_test.rs) |
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+[MIT License](LICENSE)

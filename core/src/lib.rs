@@ -7,5 +7,7 @@ pub mod indexer;
 pub mod ipc;
 pub mod mcp;
 pub mod models;
+pub mod private_fs;
+pub mod security;
 pub mod text;
 pub mod watcher;

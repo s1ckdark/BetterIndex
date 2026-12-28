@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 @MainActor
@@ -70,13 +71,7 @@ final class DaemonManager {
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)
             .first!
             .appendingPathComponent("BetterIndex")
-        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
-        let logFile = logDir.appendingPathComponent("daemon.log")
-        if !FileManager.default.fileExists(atPath: logFile.path) {
-            FileManager.default.createFile(atPath: logFile.path, contents: nil)
-        }
-        if let handle = try? FileHandle(forWritingTo: logFile) {
-            handle.seekToEndOfFile()
+        if let handle = Self.openPrivateLog(in: logDir) {
             proc.standardOutput = handle
             proc.standardError = handle
         }
@@ -88,6 +83,38 @@ final class DaemonManager {
         } catch {
             return false
         }
+    }
+
+    /// Open `daemon.log` for appending as an owner-only file (0600) in an owner-only directory (0700).
+    /// Symlinks, files with further hard links and files or directories of other users are neither
+    /// written to nor changed; logging is skipped then.
+    private static func openPrivateLog(in dir: URL) -> FileHandle? {
+        try? FileManager.default.createDirectory(
+            at: dir.deletingLastPathComponent(), withIntermediateDirectories: true)
+        mkdir(dir.path, 0o700)
+        let dirFd = open(dir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFd >= 0 else { return nil }
+        defer { close(dirFd) }
+        guard restrictToOwner(dirFd, type: S_IFDIR, mode: 0o700) else { return nil }
+
+        let flags = O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        let fd = openat(dirFd, "daemon.log", flags, 0o600) // relative to the directory just checked
+        guard fd >= 0 else { return nil }
+        guard restrictToOwner(fd, type: S_IFREG, mode: 0o600) else {
+            close(fd)
+            return nil
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    private static func restrictToOwner(_ fd: Int32, type: mode_t, mode: mode_t) -> Bool {
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == type, st.st_uid == geteuid(),
+            type == S_IFDIR || st.st_nlink == 1
+        else {
+            return false
+        }
+        return st.st_mode & 0o777 & ~mode == 0 || fchmod(fd, mode) == 0
     }
 
     func stopManagedDaemon() {
